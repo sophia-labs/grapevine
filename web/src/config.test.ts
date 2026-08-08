@@ -5,6 +5,7 @@ import { grapevineApiBase, resolveConfig } from './config.js'
 import type { GrapevineClient } from './client.js'
 import { GrapevineApp } from './grapevine-app.js'
 import { agentMention } from './grapevine-composer.js'
+import { createDemoBindings } from './demo.js'
 
 describe('Grapevine browser binding', () => {
   it('binds the exact owner-scoped cloud-2 API path', () => {
@@ -42,5 +43,15 @@ describe('Grapevine browser binding', () => {
 
     expect(app.shadowRoot?.textContent).toContain('Enter with your Sophia identity')
     app.remove()
+  })
+
+  it('round-trips local preview messages without a network service', async () => {
+    const demo = createDemoBindings()
+    expect(demo.auth.snapshot().status).toBe('authenticated')
+
+    await demo.client.send('garden', 'A local preview message.', 'preview_nonce')
+    const messages = await demo.client.messages('garden')
+
+    expect(messages.at(-1)?.content).toBe('A local preview message.')
   })
 })

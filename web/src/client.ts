@@ -41,7 +41,14 @@ export interface ZulipMessage {
   readonly content?: string
 }
 
-export class GrapevineClient {
+export interface GrapevineClientPort {
+  me(): Promise<Bootstrap>
+  link(): Promise<{ readonly link: IdentityLink }>
+  messages(targetId: string): Promise<readonly ZulipMessage[]>
+  send(targetId: string, content: string, clientNonce: string): Promise<unknown>
+}
+
+export class GrapevineClient implements GrapevineClientPort {
   private readonly apiBase: string
 
   constructor(

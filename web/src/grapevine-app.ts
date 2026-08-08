@@ -1,16 +1,24 @@
-import type { AuthSessionSnapshot, CognitoAuthSession } from '@shrubbery/source/gateway'
+import type { AuthSessionSnapshot } from '@shrubbery/source/gateway'
 import type { HojaComposerDetail } from '@shrubbery/hoja'
 import { LitElement, type PropertyValues, css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 
-import type { Bootstrap, GrapevineTarget, ZulipMessage } from './client.js'
-import { GrapevineClient } from './client.js'
+import type { Bootstrap, GrapevineClientPort, GrapevineTarget, ZulipMessage } from './client.js'
 import './grapevine-composer.js'
+
+export interface GrapevineAuthSession {
+  snapshot(): AuthSessionSnapshot
+  whenReady(): Promise<void>
+  onChange(listener: () => void): () => void
+  signIn(identity: string, password: string): Promise<unknown>
+  signOut(): Promise<void> | void
+}
 
 @customElement('grapevine-app')
 export class GrapevineApp extends LitElement {
-  @property({ attribute: false }) authSession!: CognitoAuthSession
-  @property({ attribute: false }) client!: GrapevineClient
+  @property({ attribute: false }) authSession!: GrapevineAuthSession
+  @property({ attribute: false }) client!: GrapevineClientPort
+  @property({ type: Boolean }) demo = false
 
   @state() private auth: AuthSessionSnapshot | null = null
   @state() private bootstrap: Bootstrap | null = null
@@ -23,7 +31,7 @@ export class GrapevineApp extends LitElement {
   @state() private password = ''
 
   private stopAuth?: () => void
-  private boundAuth?: CognitoAuthSession
+  private boundAuth?: GrapevineAuthSession
 
   connectedCallback(): void {
     super.connectedCallback()
@@ -125,7 +133,9 @@ export class GrapevineApp extends LitElement {
     const link = this.bootstrap?.identity.link
     const target = this.target()
     return html`
-      <header><div><p>Sophia · cloud-2</p><h1>Grapevine</h1></div><button class="quiet" @click=${() => this.authSession.signOut()}>sign out</button></header>
+      <header><div><p>${this.demo ? 'Sophia · local preview' : 'Sophia · cloud-2'}</p><h1>Grapevine</h1></div>${this.demo
+        ? html`<span class="preview">fixture data</span>`
+        : html`<button class="quiet" @click=${() => this.authSession.signOut()}>sign out</button>`}</header>
       <main>
         ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
         ${!this.bootstrap ? html`<p>opening the conversation edge…</p>` : !link ? html`
@@ -172,6 +182,7 @@ export class GrapevineApp extends LitElement {
     main { min-height: 0; display: grid; grid-template-rows: auto auto 1fr auto; gap: 1rem; padding-block: 1rem max(1rem, env(safe-area-inset-bottom)); }
     nav { display: flex; gap: .5rem; overflow-x: auto; }
     nav button, .quiet { border: 0; border-radius: 999px; background: transparent; color: inherit; padding: .55rem .8rem; font: inherit; cursor: pointer; }
+    .preview { color: var(--mn-color-text-muted); font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; }
     nav button.active { background: var(--mn-color-surface-accent-subtle, #dce9df); color: var(--mn-color-text-accent, #2e6a4f); }
     .thread { min-height: 12rem; overflow-y: auto; display: grid; align-content: end; gap: 1rem; padding-block: .5rem; }
     article { display: grid; grid-template-columns: 2.35rem 1fr; gap: .7rem; }
