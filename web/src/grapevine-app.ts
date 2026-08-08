@@ -1,6 +1,6 @@
 import type { AuthSessionSnapshot, CognitoAuthSession } from '@shrubbery/source/gateway'
 import type { HojaComposerDetail } from '@shrubbery/hoja'
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, type PropertyValues, css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 
 import type { Bootstrap, GrapevineTarget, ZulipMessage } from './client.js'
@@ -23,23 +23,40 @@ export class GrapevineApp extends LitElement {
   @state() private password = ''
 
   private stopAuth?: () => void
+  private boundAuth?: CognitoAuthSession
 
   connectedCallback(): void {
     super.connectedCallback()
+    this.bindAuth()
+  }
+
+  protected updated(changed: PropertyValues<this>): void {
+    if (changed.has('authSession')) this.bindAuth()
+  }
+
+  private bindAuth(): void {
+    if (!this.isConnected || !this.authSession || this.boundAuth === this.authSession) return
+    this.stopAuth?.()
+    const session = this.authSession
+    this.boundAuth = session
     const update = () => {
-      this.auth = this.authSession.snapshot()
-      if (this.auth.status === 'authenticated') void this.load()
+      this.auth = session.snapshot()
+      if (this.auth.status === 'authenticated' && this.client) void this.load()
       else {
         this.bootstrap = null
         this.messages = []
       }
     }
-    this.stopAuth = this.authSession.onChange(update)
-    void this.authSession.whenReady().then(update)
+    this.stopAuth = session.onChange(update)
+    void session.whenReady().then(update).catch(error => {
+      this.error = error instanceof Error ? error.message : String(error)
+    })
   }
 
   disconnectedCallback(): void {
     this.stopAuth?.()
+    this.stopAuth = undefined
+    this.boundAuth = undefined
     super.disconnectedCallback()
   }
 

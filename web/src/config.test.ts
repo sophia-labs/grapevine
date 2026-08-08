@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import type { CognitoAuthSession } from '@shrubbery/source/gateway'
 
 import { grapevineApiBase, resolveConfig } from './config.js'
+import type { GrapevineClient } from './client.js'
+import { GrapevineApp } from './grapevine-app.js'
 import { agentMention } from './grapevine-composer.js'
 
 describe('Grapevine browser binding', () => {
@@ -19,5 +22,25 @@ describe('Grapevine browser binding', () => {
   it('adapts an Agent binding to canonical Zulip mention markup', () => {
     expect(agentMention({ zulipUserId: 42, agentRef: 'urn:sophia:agent:sophia', label: 'Sophia' }))
       .toBe('@**Sophia|42**')
+  })
+
+  it('binds Cognito when main assigns the session after the element connects', async () => {
+    const app = new GrapevineApp()
+    document.body.append(app)
+    await app.updateComplete
+    expect(app.shadowRoot?.textContent).toContain('restoring identity')
+
+    app.client = {} as GrapevineClient
+    app.authSession = {
+      snapshot: () => ({ status: 'anonymous' }),
+      onChange: () => () => undefined,
+      whenReady: async () => undefined,
+    } as unknown as CognitoAuthSession
+    await app.updateComplete
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await app.updateComplete
+
+    expect(app.shadowRoot?.textContent).toContain('Enter with your Sophia identity')
+    app.remove()
   })
 })
