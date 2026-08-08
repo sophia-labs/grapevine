@@ -1,0 +1,38 @@
+[project]
+name = "sophia-grapevine"
+version = "0.1.0"
+description = "Headless Zulip edge and Meaningful Object projector for Sophia cloud-2"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aiohttp>=3.11,<4",
+    "jsonschema>=4.23,<5",
+    "PyJWT>=2.10,<3",
+]
+
+[project.scripts]
+grapevine = "grapevine.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.25,<2",
+    "ruff>=0.12,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/grapevine"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]

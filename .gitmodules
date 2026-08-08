@@ -1,0 +1,3 @@
+[submodule "vendor/shrubbery"]
+	path = vendor/shrubbery
+	url = git@github.com:sophia-labs/shrubbery.git

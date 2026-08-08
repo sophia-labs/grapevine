@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sophia.dev/grapevine/v1/agent-reply.schema.json",
+  "title": "Grapevine Agent Reply Plan v1",
+  "oneOf": [
+    { "$ref": "#/$defs/responded" },
+    { "$ref": "#/$defs/noAction" },
+    { "$ref": "#/$defs/needsHuman" }
+  ],
+  "$defs": {
+    "base": {
+      "type": "object",
+      "required": ["schema", "eventId", "agentRef", "disposition", "targetId", "replyToMessageId"],
+      "properties": {
+        "schema": { "const": "sophia.grapevine.agent-reply.v1" },
+        "eventId": { "type": "string", "pattern": "^gv_[0-9a-f]{64}$" },
+        "agentRef": { "type": "string", "pattern": "^urn:" },
+        "disposition": { "enum": ["responded", "no_action", "needs_human"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "replyToMessageId": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "responded": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema", "eventId", "agentRef", "disposition", "targetId", "replyToMessageId", "text"],
+          "properties": {
+            "schema": true, "eventId": true, "agentRef": true, "targetId": true, "replyToMessageId": true,
+            "disposition": { "const": "responded" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 10000 }
+          }
+        }
+      ]
+    },
+    "noAction": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema", "eventId", "agentRef", "disposition", "targetId", "replyToMessageId"],
+          "properties": {
+            "schema": true, "eventId": true, "agentRef": true, "targetId": true, "replyToMessageId": true,
+            "disposition": { "const": "no_action" }
+          }
+        }
+      ]
+    },
+    "needsHuman": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema", "eventId", "agentRef", "disposition", "targetId", "replyToMessageId", "note"],
+          "properties": {
+            "schema": true, "eventId": true, "agentRef": true, "targetId": true, "replyToMessageId": true,
+            "disposition": { "const": "needs_human" },
+            "note": { "type": "string", "minLength": 1, "maxLength": 2000 }
+          }
+        }
+      ]
+    }
+  }
+}

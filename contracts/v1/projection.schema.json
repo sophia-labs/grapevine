@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sophia.dev/grapevine/v1/projection.schema.json",
+  "title": "Sophia Grapevine Meaningful Object Projection v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "object_type",
+    "schema_version",
+    "subject",
+    "outcome",
+    "computation_status",
+    "projection_definition",
+    "graph_id",
+    "realm_id",
+    "as_of",
+    "source_snapshot",
+    "record_subjects",
+    "projection",
+    "queue_generation_sha256",
+    "records"
+  ],
+  "properties": {
+    "object_type": { "const": "GrapevineProjectionEvaluation" },
+    "schema_version": { "const": 1 },
+    "subject": { "$ref": "#/$defs/urn" },
+    "outcome": { "const": "ok" },
+    "computation_status": { "const": "ok" },
+    "projection_definition": {
+      "const": "urn:sophia:grapevine:projection:zulip_conversation_v1"
+    },
+    "graph_id": { "type": "string", "minLength": 1 },
+    "realm_id": { "type": "string", "minLength": 1 },
+    "as_of": { "type": "string", "format": "date-time" },
+    "source_snapshot": { "$ref": "#/$defs/sourceSnapshot" },
+    "record_subjects": { "type": "array", "items": { "$ref": "#/$defs/urn" } },
+    "projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["definition", "engine", "canonicalization"],
+      "properties": {
+        "definition": { "$ref": "#/$defs/urn" },
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "const": "grapevine-python-fold" },
+            "version": { "const": "1" }
+          }
+        },
+        "canonicalization": { "const": "sorted-key-json-utf8-v1" }
+      }
+    },
+    "queue_generation_sha256": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    },
+    "records": { "type": "array", "items": { "$ref": "#/$defs/record" } }
+  },
+  "$defs": {
+    "urn": { "type": "string", "pattern": "^urn:" },
+    "sourceSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "object_type",
+        "schema_version",
+        "subject",
+        "source_system",
+        "source_authority",
+        "source_ref",
+        "captured_at",
+        "sha256",
+        "bytes",
+        "line_count",
+        "unique_event_count"
+      ],
+      "properties": {
+        "object_type": { "const": "SourceSnapshot" },
+        "schema_version": { "const": 1 },
+        "subject": { "$ref": "#/$defs/urn" },
+        "source_system": { "const": "grapevine" },
+        "source_authority": {
+          "const": "zulip-and-cognito-gateway-testimony"
+        },
+        "source_ref": { "type": "string", "minLength": 1 },
+        "captured_at": { "type": "string", "format": "date-time" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "line_count": { "type": "integer", "minimum": 1 },
+        "unique_event_count": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "record": {
+      "type": "object",
+      "required": [
+        "object_type",
+        "schema_version",
+        "subject",
+        "projection_definition",
+        "as_of",
+        "evidence"
+      ],
+      "properties": {
+        "object_type": {
+          "enum": [
+            "GrapevineParticipant",
+            "GrapevineStream",
+            "GrapevineTopic",
+            "GrapevineMessage",
+            "GrapevineReaction",
+            "GrapevineIdentityLink"
+          ]
+        },
+        "schema_version": { "const": 1 },
+        "subject": { "$ref": "#/$defs/urn" },
+        "projection_definition": {
+          "const": "urn:sophia:grapevine:projection:zulip_conversation_v1"
+        },
+        "as_of": { "type": "string", "format": "date-time" },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_snapshot",
+            "projection_definition",
+            "event_ids",
+            "event_count"
+          ],
+          "properties": {
+            "source_snapshot": { "$ref": "#/$defs/urn" },
+            "projection_definition": { "$ref": "#/$defs/urn" },
+            "event_ids": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^gv_[0-9a-f]{64}$" }
+            },
+            "event_count": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    }
+  }
+}

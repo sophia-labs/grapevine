@@ -1,0 +1,14 @@
+{
+  "name": "sophia-grapevine",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@9.0.0",
+  "scripts": {
+    "web:build": "pnpm --filter @sophia/grapevine-web build",
+    "web:test": "pnpm --filter @sophia/grapevine-web test",
+    "web:typecheck": "pnpm --filter @sophia/grapevine-web typecheck"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sophia.dev/grapevine/v1/source-event.schema.json",
+  "title": "Sophia Grapevine Zulip Source Event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "event_id",
+    "observed_at_ms",
+    "subject_at_ms",
+    "witness",
+    "seq",
+    "kind",
+    "graph_id",
+    "realm_id",
+    "native_cursor",
+    "payload"
+  ],
+  "properties": {
+    "schema": { "const": "sophia.grapevine.source-event.v1" },
+    "event_id": { "type": "string", "pattern": "^gv_[0-9a-f]{64}$" },
+    "observed_at_ms": { "$ref": "#/$defs/timestamp" },
+    "subject_at_ms": { "$ref": "#/$defs/timestamp" },
+    "witness": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\s]+$"
+    },
+    "seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "kind": {
+      "enum": [
+        "zulip.message.upsert",
+        "zulip.message.update",
+        "zulip.message.delete",
+        "zulip.reaction.add",
+        "zulip.reaction.remove",
+        "zulip.participant.upsert",
+        "zulip.subscription.upsert",
+        "zulip.queue.reset",
+        "grapevine.identity.linked"
+      ]
+    },
+    "graph_id": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+    },
+    "realm_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "native_cursor": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "payload": { "type": "object" }
+  },
+  "$defs": {
+    "timestamp": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+  }
+}
