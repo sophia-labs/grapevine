@@ -1,6 +1,6 @@
 # Conversation source readers — first local slice
 
-These pure byte-input functions emit the Garden-owned
+The pure byte-input reader functions emit the Garden-owned
 `sophia.conversation-archive.v1` contract. They do not access a database, filesystem,
 network, provider, graph, or agent runtime. The existing Grapevine/Zulip fold is
 unchanged. The September 8 correspondence candidate is a separate, unmerged
@@ -22,8 +22,9 @@ JSON exports use `kind` instead of `table`. Kinds are `session`, `message`, `par
 all message and part joins must agree with it. Legacy messages can have nested
 parts or separate part records, never both. SQLite message/part rows contain their
 original JSON `data` string and explicit row IDs. Record order is the retained
-export order, not inferred historical chronology. Producing a consistent SQLite
-export from a live database/WAL is a separate, unimplemented capture boundary.
+export order, not inferred historical chronology. The separate capture module
+below produces bounded private inputs; it does not turn a reader library into a
+deployed service or assert live-corpus completeness.
 
 Every `SourceRef.recordSha256` hashes the exact UTF-8 `recordJson` bytes from the
 export; `artifactSha256` hashes the exact full export bytes. Nested-part refs point
@@ -98,3 +99,62 @@ qualified; it is not mislabeled as text/plain. Exact plain text uses `kind: text
 Current native acceptance does not certify an HTML renderer. Run the synthetic
 fixture emitter with `--zulip` to exercise the actual existing source normalizer
 through this reader, with realm-collision and changed-observation variants.
+
+## Private capture/operator slice
+
+The packaged `grapevine-conversation` command (also
+`python -m grapevine.conversation_readers.cli`) has only four finite modes:
+`sqlite-snapshot`, `sqlite-export`, `legacy-json`, and `compare`. It has **no**
+network, service, upload, native import, Agent synthesis or execution mode.
+Outputs require a fresh directory (0700, files0600); failures retain owned partial
+capture and typed failure evidence rather than overwrite/retry. Source code and
+synthetic qualification are not an installed cloud-1 collector or live service.
+
+`sqlite-snapshot` opens the explicitly supplied DB read-only, establishes a read
+transaction and uses SQLite's online backup API, including committed WAL state.
+A separate WAL writer's later commit is invisible to the pinned snapshot; an
+uncommitted write is excluded. The new destination alone is converted to a
+standalone journal mode and checked. Backup size, progress time and SQLite VM work
+are bounded. See the primary [backup](https://sqlite.org/backup.html) and
+[snapshot isolation](https://sqlite.org/isolation.html) contracts. Tests exercise
+both a concurrent committed writer and an uncommitted writer, not just a copied
+standalone DB. Source DB/WAL bytes are unchanged in the quiescent fixture; SQLite
+shared-memory read-lock/index bookkeeping may occur, so zero filesystem metadata
+writes are not claimed. The read transaction can delay WAL checkpoint truncation.
+
+The resulting DB is a **derived consistent capture**, not an original DB/WAL file
+copy, whole-volume backup or live writer/cutover fence. It retains unknown tables,
+BLOB values and auth columns in restricted custody. It does not prove that files
+already omitted from a supplied copy existed in that copy. No source is deleted,
+checkpointed, migrated or used to start OpenCode. No current private DB has been
+captured by this increment.
+
+`sqlite-export` checks that captured DB's exact hash, then exports the selected
+legacy `session`/`message`/`part` rows with explicit owner-only binding. It checks
+selected row sizes before materializing them in Python. Row JSON is labelled
+`derived-sql-values-json-v1`; original `data` TEXT values survive exactly. Export
+order is table order then binary source-ID order, **not** claimed chronology.
+The full database remains custody for unprojected columns/tables. The currently
+observed deployed schema includes `session_message` and `session_share`; either
+table holds this narrow exporter until its membership/sharing semantics are
+qualified. An empty table name is not silently ignored as proof of privacy.
+
+`legacy-json` takes an exact source-qualified selection of source-relative paths
+and record kinds. It handles the observed `storage/{session,message,part}` and
+older project-nested layout without running the old storage migrations. Every
+selected first-read byte is retained separately and rehashed against a second
+read before acceptance. Symlinks, escaping/duplicate paths, source drift and
+owner/session mismatch refuse. Matching observations are not a writer fence,
+global directory census or proof that unselected history/attachments never existed.
+
+Raw DB, file and row-export custody can contain authentication. They must **not**
+be exposed as ordinary archive attachments or copied to runtime configuration.
+The sanitized archive only carries opaque SourceRefs; possession of a reference
+does not authorize retrieval. The eventual native account API must independently
+admit owner/audience/custody evidence, not trust archive claims or serve raw auth.
+
+`compare` reports overlaps only for exact source realm/conversation/owner/graph.
+It distinguishes equal visible projection from equal custody and changed
+observations, preserving both inputs. A missing record is never a deletion;
+title similarity never joins identity; no winner, merged conversation or Agent
+is synthesized. Old flat-RDF lineage remains an explicit unsupported adapter.
