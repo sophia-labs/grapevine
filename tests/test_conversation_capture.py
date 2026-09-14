@@ -187,7 +187,8 @@ def test_large_unprojected_column_is_refused_before_python_row_encoding(tmp_path
             artifact_locator="synthetic/export.json")
 
 
-@pytest.mark.parametrize("case", ["wrong-hash", "owner", "share", "membership", "sharing-table"])
+@pytest.mark.parametrize("case", ["wrong-hash", "owner", "share", "membership",
+                                  "sharing-table", "sharing-view"])
 def test_sqlite_export_rejects_unqualified_boundary(tmp_path, case):
     source = tmp_path / "source.db"
     with closing(database(source)) as writer:
@@ -197,8 +198,12 @@ def test_sqlite_export_rejects_unqualified_boundary(tmp_path, case):
             writer.execute("ALTER TABLE session ADD COLUMN share_url TEXT")
             writer.execute("UPDATE session SET share_url='https://example.invalid/shared'")
         elif case in {"membership", "sharing-table"}:
+            # 2026-09-14: presence alone no longer holds; a ROW still does.
             table = "session_message" if case == "membership" else "session_share"
             writer.execute(f"CREATE TABLE {table}(id TEXT)")
+            writer.execute(f"INSERT INTO {table} VALUES ('shared-row')")
+        elif case == "sharing-view":
+            writer.execute("CREATE VIEW session_share AS SELECT id FROM session")
         writer.commit()
         receipt = snapshot_sqlite(source, tmp_path / "capture",
                                   source_locator="synthetic/source.db")
@@ -206,6 +211,22 @@ def test_sqlite_export_rejects_unqualified_boundary(tmp_path, case):
         export_sqlite_snapshot(tmp_path / "capture/snapshot.sqlite3",
             expected_sha256="0" * 64 if case == "wrong-hash" else receipt["snapshot"]["sha256"],
             binding=scope(), artifact_locator="synthetic/export.json")
+
+
+def test_sqlite_export_accepts_present_but_empty_sharing_tables(tmp_path):
+    """The deployed schema's exact shape: both tables exist with zero rows."""
+    source = tmp_path / "source.db"
+    with closing(database(source)) as writer:
+        writer.execute("CREATE TABLE session_message(id TEXT)")
+        writer.execute("CREATE TABLE session_share(id TEXT)")
+        writer.commit()
+        receipt = snapshot_sqlite(source, tmp_path / "capture",
+                                  source_locator="synthetic/source.db")
+    raw, archive = export_sqlite_snapshot(
+        tmp_path / "capture/snapshot.sqlite3",
+        expected_sha256=receipt["snapshot"]["sha256"],
+        binding=scope(), artifact_locator="synthetic/export.json")
+    assert archive["messages"], "empty-table schema must still export the session"
 
 
 def legacy_files(root):

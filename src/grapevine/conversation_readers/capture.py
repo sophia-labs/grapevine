@@ -181,8 +181,19 @@ def export_sqlite_snapshot(
         connection.execute("BEGIN")
         tables = dict(connection.execute("SELECT name,type FROM sqlite_schema WHERE type IN "
                                          "('table','view')"))
-        if set(tables) & {"session_message", "session_share"}:
-            raise ReaderHold("sqlite-membership-or-sharing-contract-unqualified")
+        # 2026-09-14: the deployed schema carries session_message/session_share
+        # as empty tables (measured: zero rows), so PRESENCE alone no longer
+        # holds. The promise stands unchanged: any ROW is an unqualified
+        # membership/sharing contract and refuses, witnessed inside this same
+        # read transaction; a non-table object of either name stays a hold.
+        for shared in ("session_message", "session_share"):
+            if shared in tables:
+                if tables[shared] != "table":
+                    raise ReaderHold("sqlite-membership-or-sharing-contract-unqualified")
+                (shared_rows,) = connection.execute(
+                    f'SELECT count(*) FROM "{shared}"').fetchone()
+                if shared_rows:
+                    raise ReaderHold("sqlite-membership-or-sharing-contract-unqualified")
         required = {"session": {"id"}, "message": {"id", "session_id", "data"},
                     "part": {"id", "session_id", "message_id", "data"}}
         size = 0
