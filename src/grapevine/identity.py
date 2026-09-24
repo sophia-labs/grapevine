@@ -44,6 +44,7 @@ class MessageTarget:
     channel: str
     topic: str
     label: str
+    agent_ref: str | None = None
 
     @classmethod
     def parse(cls, value: object) -> MessageTarget:
@@ -60,7 +61,13 @@ class MessageTarget:
             raise ValueError("send target id must be a compact token")
         if max(len(channel), len(topic), len(label)) > 256:
             raise ValueError("send target field is too long")
-        return cls(target_id, channel, topic, label)
+        agent_ref = value.get("agentRef")
+        if agent_ref is not None and (
+            not isinstance(agent_ref, str) or not agent_ref.startswith("urn:")
+            or len(agent_ref) > 512 or any(character.isspace() for character in agent_ref)
+        ):
+            raise ValueError("send target agentRef must be an explicit Agent URN")
+        return cls(target_id, channel, topic, label, agent_ref)
 
     def public_dict(self) -> dict[str, str]:
         return {
@@ -68,6 +75,7 @@ class MessageTarget:
             "channel": self.channel,
             "topic": self.topic,
             "label": self.label,
+            **({"agentRef": self.agent_ref} if self.agent_ref is not None else {}),
         }
 
 

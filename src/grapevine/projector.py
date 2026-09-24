@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json, content_subject, milliseconds_to_rfc3339, sha256_bytes
+from .correspondence import is_correspondence_content, project_correspondence
 from .events import SourceEvent
 
 PROJECTION_DEFINITION = "urn:sophia:grapevine:projection:zulip_conversation_v1"
@@ -196,6 +197,7 @@ def project(
     records.extend(_message_records(messages, bindings, snapshot["subject"]))
     records.extend(_reaction_records(reactions, snapshot["subject"]))
     records.extend(_identity_link_records(identity_links, snapshot["subject"]))
+    records.extend(project_correspondence(ordered, source_snapshot=snapshot["subject"]))
     records.sort(key=lambda record: record["subject"])
 
     packet_body = {
@@ -232,6 +234,10 @@ def addressed_agent_bindings(
     if event.kind != "zulip.message.upsert":
         return ()
     message = _object(event.payload, "message")
+    # A letter is testimony, including when malformed. Reading or importing it
+    # does not grant runtime authority even if its body contains agent mentions.
+    if is_correspondence_content(message.get("content")):
+        return ()
     sender_id = message.get("sender_id")
     targets = _message_agent_user_ids(message)
     return tuple(

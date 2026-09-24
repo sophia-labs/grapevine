@@ -130,6 +130,9 @@ def _object_triples(value: Mapping[str, Any], evaluation_subject: str) -> set[st
         return set()
     if not isinstance(object_type, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", object_type):
         raise ValueError("Meaningful Object object_type is invalid")
+    definition = value.get("projection_definition", PROJECTION_DEFINITION)
+    if not isinstance(definition, str) or not definition.startswith("urn:"):
+        raise ValueError("Meaningful Object projection_definition is invalid")
     triples = {
         _triple(subject, RDF_TYPE, f"{GV}{object_type}", iri_object=True),
         _typed_triple(
@@ -138,7 +141,7 @@ def _object_triples(value: Mapping[str, Any], evaluation_subject: str) -> set[st
             int(value.get("schema_version", 1)),
             "integer",
         ),
-        _triple(subject, f"{GV}projectionDefinition", PROJECTION_DEFINITION, iri_object=True),
+        _triple(subject, f"{GV}projectionDefinition", definition, iri_object=True),
         _triple(subject, f"{PROV}wasGeneratedBy", evaluation_subject, iri_object=True),
         _triple(subject, f"{GV}canonicalObject", canonical_json(value).decode("utf-8")),
     }

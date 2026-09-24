@@ -9,9 +9,11 @@ from aiohttp import web
 
 from .canonical import canonical_json, sha256_bytes
 from .config import Config
-from .events import identity_link_event
+from .correspondence import encode_envelope
+from .events import identity_link_event, normalize_backfill_message
 from .identity import IdentityAssertion, IdentityLinkError, MessageTarget, ZulipIdentityBroker
 from .ledger import EventLedger, SourceConflict
+from .projector import project
 from .zulip_api import ZulipError
 
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
@@ -47,6 +49,8 @@ class GrapevineApi:
         app.router.add_post("/api/v1/link", self.link)
         app.router.add_get("/api/v1/messages", self.messages)
         app.router.add_post("/api/v1/messages", self.send)
+        app.router.add_get("/api/v1/correspondence", self.correspondence)
+        app.router.add_post("/api/v1/correspondence", self.send_correspondence)
 
     async def me(self, request: web.Request) -> web.Response:
         try:
@@ -93,7 +97,7 @@ class GrapevineApi:
                 zulip_user_id=link.zulip_user_id,
                 zulip_api_email=link.zulip_api_email,
             )
-            await asyncio.to_thread(self.ledger.append, event)
+            await asyncio.to_thread(self.ledger.append_observation, event)
             await self.on_source_commit()
             return web.json_response(
                 {"schema": "sophia.grapevine.identity-link.v1", "link": link.public_dict()},
@@ -113,6 +117,12 @@ class GrapevineApi:
                 await resolved.client.close()
 
     async def messages(self, request: web.Request) -> web.Response:
+        return await self._messages(request, correspondence=False)
+
+    async def correspondence(self, request: web.Request) -> web.Response:
+        return await self._messages(request, correspondence=True)
+
+    async def _messages(self, request: web.Request, *, correspondence: bool) -> web.Response:
         resolved = None
         try:
             assertion = self._assertion(request)
@@ -129,10 +139,34 @@ class GrapevineApi:
                     {"operator": "topic", "operand": target.topic},
                 ),
             )
-            return web.json_response(
-                {"schema": "sophia.grapevine.messages.v1", "messages": messages},
-                headers={"cache-control": "no-store"},
-            )
+            if not correspondence:
+                body = {"schema": "sophia.grapevine.messages.v1", "messages": messages}
+            else:
+                # Visibility is checked by Zulip as the authenticated caller on
+                # every read. Never expose the ingestion bot's larger ledger.
+                events = [
+                    normalize_backfill_message(
+                        message, graph_id=self.config.graph_id, realm_id=self.config.realm_id
+                    )
+                    for message in messages
+                ]
+                records = (
+                    [
+                        record for record in project(events).records
+                        if record["object_type"] == "GrapevineCorrespondence"
+                    ]
+                    if events else []
+                )
+                body = {
+                    "schema": "sophia.grapevine.correspondence-read.v1",
+                    "records": records,
+                    "observation": "current-authorized-zulip-history",
+                    "historyComplete": False,
+                    "gardenPersistence": "not-attested-by-this-read",
+                    "recipientAcknowledgementRecorded": False,
+                    "runtimeLaunched": False,
+                }
+            return web.json_response(body, headers={"cache-control": "no-store"})
         except ApiError as error:
             return _error(error)
         except IdentityLinkError:
@@ -144,12 +178,26 @@ class GrapevineApi:
                 await resolved.client.close()
 
     async def send(self, request: web.Request) -> web.Response:
+        return await self._send(request, correspondence=False)
+
+    async def send_correspondence(self, request: web.Request) -> web.Response:
+        return await self._send(request, correspondence=True)
+
+    async def _send(self, request: web.Request, *, correspondence: bool) -> web.Response:
         resolved = None
         try:
             assertion = self._assertion(request)
             body = await _json_body(request)
             target = self._target(body.get("targetId"))
-            content = body.get("content")
+            if correspondence:
+                if set(body) != {"targetId", "clientNonce", "envelope"}:
+                    raise ApiError(400, "correspondence-request-fields-invalid")
+                try:
+                    content = encode_envelope(body.get("envelope"))
+                except (TypeError, ValueError) as error:
+                    raise ApiError(400, "correspondence-envelope-invalid") from error
+            else:
+                content = body.get("content")
             nonce = body.get("clientNonce")
             if not isinstance(content, str) or not content.strip() or len(content) > 10_000:
                 raise ApiError(400, "message-content-invalid")
@@ -260,6 +308,10 @@ def _send_response(message_id: int | None, *, replay: bool) -> web.Response:
             "schema": "sophia.grapevine.send-receipt.v1",
             "zulipMessageId": message_id,
             "replay": replay,
+            "delivery": "zulip-accepted",
+            "gardenPersistence": "not-attested-by-this-receipt",
+            "recipientAcknowledgementRecorded": False,
+            "runtimeLaunched": False,
         },
         status=200 if replay else 201,
         headers={"cache-control": "no-store"},

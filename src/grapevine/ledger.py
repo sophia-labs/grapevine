@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .canonical import canonical_json, sha256_bytes
-from .events import SourceEvent
+from .events import SourceEvent, subject_time_uses_observation
 from .identity import IdentityLink
 
 
@@ -198,6 +198,40 @@ class EventLedger:
 
     def append_all(self, events: Iterable[SourceEvent]) -> list[CommitReceipt]:
         return [self.append(event) for event in events]
+
+    def append_observation(self, event: SourceEvent) -> CommitReceipt:
+        """Keep the first observation when the same native testimony is seen again.
+
+        Queue replay and bounded history reconciliation acquire a new local clock
+        value. That is not a source edit. The strict append contract stays intact:
+        only the locally assigned observation time (and its subject-time fallback)
+        may differ; all source identity, payload and attribution must still match.
+        The original bytes/digest are returned, never replaced by a replay.
+        """
+        event.validate()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT canonical_json, sha256 FROM source_events WHERE native_cursor = ?",
+                (event.native_cursor,),
+            ).fetchone()
+            if row is None:
+                return self.append(event)
+            original = SourceEvent.parse(json.loads(row["canonical_json"]))
+            if original.digest != row["sha256"]:
+                raise SourceConflict(
+                    "stored source-event digest disagrees with its canonical bytes"
+                )
+            expected, incoming = original.as_dict(), event.as_dict()
+            for value, observation in ((expected, original), (incoming, event)):
+                if (subject_time_uses_observation(observation)
+                        and value["subject_at_ms"] == value["observed_at_ms"]):
+                    value["subject_at_ms"] = "local-observation-fallback"
+                value.pop("observed_at_ms")
+            if canonical_json(expected) != canonical_json(incoming):
+                raise SourceConflict(
+                    "immutable Zulip native cursor has conflicting source evidence"
+                )
+            return self.append(original)
 
     def get(self, event_id: str) -> SourceEvent | None:
         with self._lock:

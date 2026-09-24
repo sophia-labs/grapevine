@@ -111,13 +111,17 @@
             "GrapevineTopic",
             "GrapevineMessage",
             "GrapevineReaction",
-            "GrapevineIdentityLink"
+            "GrapevineIdentityLink",
+            "GrapevineCorrespondence"
           ]
         },
         "schema_version": { "const": 1 },
         "subject": { "$ref": "#/$defs/urn" },
         "projection_definition": {
-          "const": "urn:sophia:grapevine:projection:zulip_conversation_v1"
+          "enum": [
+            "urn:sophia:grapevine:projection:zulip_conversation_v1",
+            "urn:sophia:grapevine:projection:demi_correspondence_v1"
+          ]
         },
         "as_of": { "type": "string", "format": "date-time" },
         "evidence": {
@@ -140,7 +144,16 @@
             "event_count": { "type": "integer", "minimum": 1 }
           }
         }
-      }
+      },
+      "allOf": [{
+        "if": {"properties": {"object_type": {"const": "GrapevineCorrespondence"}}},
+        "then": {"properties": {"projection_definition": {
+          "const": "urn:sophia:grapevine:projection:demi_correspondence_v1"
+        }}},
+        "else": {"properties": {"projection_definition": {
+          "const": "urn:sophia:grapevine:projection:zulip_conversation_v1"
+        }}}
+      }]
     }
   }
 }

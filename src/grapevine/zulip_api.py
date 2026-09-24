@@ -84,7 +84,9 @@ class ZulipClient:
             "client_capabilities": json.dumps(
                 {
                     "notification_settings_null": True,
-                    "bulk_message_deletion": True,
+                    # The source adapter accepts singular message_id testimony.
+                    # Do not ask Zulip for message_ids until that fold exists.
+                    "bulk_message_deletion": False,
                     "user_avatar_url_field_optional": True,
                     "empty_topic_name": True,
                 },

@@ -228,3 +228,74 @@ activation requires, in order:
    credential presence in workflow inputs.
 
 The code and manifests do not perform any cloud mutation by themselves.
+
+## Demi correspondence — local candidate, not an activated service
+
+The September 8 slice carries letters inside ordinary Zulip Markdown using
+`sophia.demi.correspondence.v1`. `src/grapevine/correspondence.py` supplies a
+strict codec and a pure derived fold. `request`, `reply` and `receipt` are
+different kinds. Namespace + epoch + message ID identifies a logical letter;
+causal links pin the whole target envelope digest. Exact body whitespace is
+preserved. The claimed sender/recipient seats remain claims even when Zulip
+authenticates a sending account.
+
+The existing owner-qualified browser API adds:
+
+- `POST /correspondence`: `{targetId, clientNonce, envelope}` uses the same
+  explicit account link, configured channel/topic fence and durable outbound
+  intent as normal chat. Send acceptance attests only Zulip's message ID.
+- `GET /correspondence?targetId=...`: a fresh authorized Zulip history read,
+  limited to the latest 100 messages. It is not a complete archive or evidence
+  of Garden persistence. It never acknowledges, launches or writes read flags.
+- `GET /me` target entries may include an explicitly configured `agentRef` URN
+  for ontology-driven navigation. It is not presence or body authentication.
+
+Example envelope (not an instruction to send it):
+
+```json
+{
+  "schema": "sophia.demi.correspondence.v1",
+  "namespace": "demi-local",
+  "epoch": "2026-09-04",
+  "messageId": "garden-question-1",
+  "conversationId": "source-custody",
+  "kind": "request",
+  "fromSeat": "grapevine",
+  "toSeat": "garden",
+  "recipientZulipUserId": 42,
+  "body": "What did the source preserve?"
+}
+```
+
+Replies/receipts add `replyTo: {namespace, epoch, messageId, sha256}` and reverse
+the claimed seat addresses. `envelope_digest` computes the exact canonical
+target hash. A receipt qualifies as an addressed-account receipt only when its
+unmodified source sender matches the target's explicitly bound Zulip user ID.
+Edited/incomplete source cannot borrow the original author's identity. An
+unbound receipt is labelled claimed-only. A reply is not itself a receipt.
+
+The queue source ledger remains authority for what this edge observed; Garden
+receives its canonical source events and disposable `GrapevineCorrespondence`
+records through the existing publisher. Same logical ID/bytes coalesce while
+preserving all native source references; changed versions are conflicted, not
+silently overwritten. Edits/deletes retain prior testimony. A Zulip deletion
+event may also mean lost visibility after a move, not physical erasure; Garden
+retention and audience policy must be approved independently. This is not a
+raw HTTP byte archive or a retroactive complete Zulip history export.
+
+Same-nonce confirmed sends replay their receipt; uncertain sends refuse blind
+retry. A fresh nonce can still produce another physical Zulip message with the
+same logical letter ID: the fold detects repeats/conflicts, not global
+exactly-once delivery. Queue/history replay retains the first local observation
+bytes. Backfill preserves the configured narrow, stays bounded, and does not
+invoke agents. Recognizable letter framing, including malformed framing, never
+enters the ordinary mention-triggered agent path.
+
+The super-app pane is a separate Shrubbery source contribution; this repository
+does not assert that the pane, edge, gateway route or Zulip realm is deployed.
+Before activation choose the exact realm, authorized targets, Garden audience
+and retention policy; provision the explicit identities/secrets through their
+owners; review Sirin routes/static hosting and release artifacts; then witness
+actual delivery, source replay, archival readback and pane use. Existing local
+Demi mail is not automatically imported or rewritten. No online indicator or
+runtime launch follows from a conversation being visible.

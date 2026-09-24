@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from aiohttp import web
 
 from grapevine.zulip_api import ZulipClient
@@ -44,5 +46,8 @@ async def test_register_and_long_poll_use_zulip_documented_contract(unused_tcp_p
         assert observed["events"] == {"queue_id": "queue-1", "last_event_id": "-1"}
         assert "message" in observed["register"]["event_types"]
         assert observed["register"]["apply_markdown"] == "false"
+        assert json.loads(observed["register"]["client_capabilities"])[
+            "bulk_message_deletion"
+        ] is False
     finally:
         await runner.cleanup()

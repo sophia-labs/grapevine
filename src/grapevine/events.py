@@ -294,6 +294,20 @@ def _normalize_payload(
     raise ValueError(f"unsupported Zulip event type: {event_type or '(missing)'}")
 
 
+def subject_time_uses_observation(event: SourceEvent) -> bool:
+    """Whether normalization used a local clock rather than a source timestamp.
+
+    Equality of those clocks cannot establish this: an explicit timestamp may
+    happen to equal the local observation clock on the first delivery.
+    """
+    if event.kind == "zulip.message.upsert":
+        value = event.payload.get("message", {}).get("timestamp")
+        return not (isinstance(value, int) and not isinstance(value, bool) and value > 0)
+    if event.kind == "zulip.message.update":
+        return not isinstance(event.payload.get("patch", {}).get("edit_timestamp"), int)
+    return True
+
+
 def _message_version(message: Mapping[str, Any]) -> str:
     fields = {
         "id": _message_id(message),

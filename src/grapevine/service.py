@@ -133,7 +133,7 @@ class GrapevineService:
                 queue_id=registered.queue_id,
                 feature_level=registered.feature_level,
             )
-            await asyncio.to_thread(self.ledger.append, reset)
+            await asyncio.to_thread(self.ledger.append_observation, reset)
             await asyncio.to_thread(self.ledger.save_queue_cursor, cursor)
             await self._backfill()
             await self._publish()
@@ -172,8 +172,10 @@ class GrapevineService:
                     log.info("Ignoring unknown Zulip event type %r", raw.get("type"))
                     event = None
                 if event is not None:
-                    await asyncio.to_thread(self.ledger.append, event)
-                    committed.append(event)
+                    receipt = await asyncio.to_thread(self.ledger.append_observation, event)
+                    original = await asyncio.to_thread(self.ledger.get, receipt.event_id)
+                    assert original is not None
+                    committed.append(original)
                 cursor = QueueCursor(
                     cursor.queue_id,
                     cursor.witness,
@@ -204,6 +206,10 @@ class GrapevineService:
             anchor="newest",
             num_before=self.config.backfill_limit,
             num_after=0,
+            narrow=tuple(
+                {"operator": operator, "operand": operand}
+                for operator, operand in self.config.narrow
+            ),
         )
         observed = int(time.time() * 1000)
         for message in messages:
@@ -213,7 +219,7 @@ class GrapevineService:
                 realm_id=self.config.realm_id,
                 observed_at_ms=observed,
             )
-            await asyncio.to_thread(self.ledger.append, event)
+            await asyncio.to_thread(self.ledger.append_observation, event)
         self.health.ledger_events = self.ledger.count()
 
     async def _publish(self) -> None:
