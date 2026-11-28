@@ -1,0 +1,201 @@
+"""Conduct at run time: the rules read from the graph at each decision, the thread's history from
+the ledger, and every trip said in the thread and kept as testimony in the graph."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import defaultdict
+from typing import Any
+
+from .canonical import sha256_bytes
+from .conduct import (
+    DEFAULTS,
+    GV,
+    Conduct,
+    Message,
+    Trip,
+    after_turn,
+    before_turn,
+    conduct_from_pairs,
+    stop_trip,
+    strictest,
+    trip_active,
+)
+from .events import SourceEvent
+from .identity import MessageTarget
+
+log = logging.getLogger(__name__)
+XSD = "http://www.w3.org/2001/XMLSchema#"
+
+
+def home_iri(graph_id: str) -> str:
+    return f"urn:mnemosyne:local:graph:{graph_id}"
+
+
+def room_iri(target_id: str) -> str:
+    return f"urn:sophia:grapevine:room:{target_id}"
+
+
+def trips_graph(graph_id: str) -> str:
+    return f"urn:mnemosyne:local:graph:{graph_id}:grapevine:conduct"
+
+
+def _literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return f'"{str(value).lower()}"^^<{XSD}boolean>'
+    if isinstance(value, int):
+        return f'"{value}"^^<{XSD}integer>'
+    if isinstance(value, float):
+        return f'"{value}"^^<{XSD}decimal>'
+    return json.dumps(str(value))
+
+
+class ConductGate:
+    def __init__(self, *, garden: Any, backend: Any, ledger: Any, graph_id: str) -> None:
+        self.garden = garden
+        self.backend = backend
+        self.ledger = ledger
+        self.graph_id = graph_id
+
+    async def rules(self, target: MessageTarget, agent_ref: str) -> Conduct:
+        """The rules for this Agent in this room, read from the graph now: the home's (else the
+        built-in defaults), the room's and the Agent's own, strictest value of each."""
+        home, room = home_iri(self.graph_id), room_iri(target.target_id)
+        rows = await self.garden.select(
+            "SELECT ?subject ?p ?o WHERE { "
+            f"VALUES ?subject {{ <{home}> <{room}> <{agent_ref}> }} "
+            f"GRAPH ?g {{ ?subject <{GV}conduct> ?c }} GRAPH ?h {{ ?c ?p ?o }} }}"
+        )
+        pairs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for row in rows:
+            pairs[row.get("subject", "")].append((row.get("p", ""), row.get("o", "")))
+        home_set = conduct_from_pairs(pairs[home]) if home in pairs else DEFAULTS
+        return strictest(
+            home_set,
+            conduct_from_pairs(pairs.get(room, [])),
+            conduct_from_pairs(pairs.get(agent_ref, [])),
+        )
+
+    def _history(self, event: SourceEvent) -> tuple[list[Message], Message | None]:
+        history = self.backend.thread_messages(self.ledger.events(), event)
+        trigger = next((m for m in history if m.event_id == _event_id(event)), None)
+        return history, trigger
+
+    def _key(self, target: MessageTarget) -> str:
+        return f"conduct_trips:{target.channel}:{target.topic}"
+
+    def _trips(self, target: MessageTarget) -> list[dict[str, Any]]:
+        value = self.ledger.state(self._key(target))
+        return list(value) if isinstance(value, list) else []
+
+    async def before(self, event: SourceEvent, binding: Any, target: MessageTarget) -> bool:
+        """Whether this Agent may take this turn; a trip is said and kept when not."""
+        history, trigger = await asyncio.to_thread(self._history, event)
+        if trigger is None:
+            return False
+        responder = self.backend.agent_user(binding)
+        upto = history[: history.index(trigger) + 1]
+        rules = await self.rules(target, binding.agent_ref)
+        tripped = trip_active(self._trips(target), upto)
+        trip = before_turn(rules, upto, trigger, responder, tripped=tripped)
+        if trip is not None:
+            if trip.line:
+                await self.trip(trip, event, target, upto, responder)
+            return False
+        last = max((m.at_ms for m in upto if m.sender == responder), default=None)
+        if last is not None and rules.min_seconds_between_turns:
+            wait = rules.min_seconds_between_turns - (time.time() * 1000 - last) / 1000
+            if wait > 0:
+                await asyncio.sleep(wait)
+        return True
+
+    async def after(
+        self, event: SourceEvent, binding: Any, target: MessageTarget, text: str
+    ) -> bool:
+        """Whether the reply may be said (no "stop" since the turn began, no near-repeat)."""
+        history, trigger = await asyncio.to_thread(self._history, event)
+        if trigger is None:
+            return False
+        responder = self.backend.agent_user(binding)
+        rules = await self.rules(target, binding.agent_ref)
+        trip = after_turn(rules, history, trigger, responder, text)
+        if trip is None:
+            return True
+        if trip.rule != "stop":  # a stop has said so already, when it arrived
+            await self.trip(trip, event, target, history, responder)
+        return False
+
+    async def on_message(self, event: SourceEvent, target: MessageTarget) -> None:
+        """A person's "stop" in a thread with Agents in it trips its breaker at once."""
+        history, message = await asyncio.to_thread(self._history, event)
+        if message is None or not message.is_stop:
+            return
+        if not any(m.is_agent for m in history):
+            return
+        await self.trip(stop_trip(), event, target, history, None)
+
+    async def trip(
+        self,
+        trip: Trip,
+        event: SourceEvent,
+        target: MessageTarget,
+        history: list[Message],
+        responder: str | None,
+    ) -> None:
+        now = int(time.time() * 1000)
+        at_ms = max((m.at_ms for m in history), default=now)
+        agents = sorted(
+            {m.sender for m in history if m.is_agent} | ({responder} if responder else set())
+        )
+        key = sha256_bytes(
+            f"{target.channel}\0{target.topic}\0{_event_id(event)}\0{trip.rule}".encode()
+        )
+        trips = self._trips(target)
+        if any(t.get("key") == key for t in trips):
+            return  # this trip is said and kept already
+        record = {
+            "key": key,
+            "rule": trip.rule,
+            "limit": trip.limit,
+            "count": trip.count,
+            "at_ms": at_ms,
+            "recorded_at_ms": now,
+            "event_id": _event_id(event),
+            "agents": agents,
+        }
+        trips.append(record)
+        await asyncio.to_thread(self.ledger.set_state, self._key(target), trips)
+        subject = f"urn:sophia:grapevine:trip:{key[:32]}"
+        lines = [
+            f"<{subject}> a <{GV}BreakerTrip>",
+            f"<{GV}rule> {_literal(trip.rule)}",
+            f"<{GV}count> {_literal(trip.count)}",
+            f"<{GV}thread> {_literal(target.topic)}",
+            f"<{GV}room> <{room_iri(target.target_id)}>",
+            f"<{GV}triggerEvent> {_literal(_event_id(event))}",
+            f"<{GV}trippedAtMs> {_literal(now)}",
+        ]
+        if trip.limit is not None:
+            lines.append(f"<{GV}limit> {_literal(trip.limit)}")
+        for agent in agents:
+            lines.append(f"<{GV}agentUser> {_literal(agent)}")
+        try:
+            await self.garden.update(
+                f"INSERT DATA {{ GRAPH <{trips_graph(self.graph_id)}> {{ "
+                + " ;\n  ".join(lines)
+                + " . } }"
+            )
+        except Exception as error:  # noqa: BLE001 (the trip holds; the testimony is retried never)
+            log.error("could not keep the breaker trip in the graph: %s", error)
+        log.warning(
+            "conduct: %s tripped in %s (%s of %s)", trip.rule, target.topic, trip.count, trip.limit
+        )
+        await self.backend.send_notice(target, trip.line, event, key=f"trip:{key}")
+
+
+def _event_id(event: SourceEvent) -> str:
+    raw = event.payload.get("event")
+    return str(raw.get("event_id")) if isinstance(raw, dict) else event.event_id

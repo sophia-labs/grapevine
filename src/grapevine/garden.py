@@ -193,6 +193,20 @@ class GardenClient:
             projection_subject=packet.subject,
         )
 
+    async def select(self, query: str) -> list[dict[str, str]]:
+        """A SPARQL SELECT through the door; each row's terms as plain text (IRIs without their
+        brackets, literals without quotes or datatype)."""
+        response = await self._post(f"{self.route_prefix}/api/sparql/query", {"query": query})
+        rows = response.get("rows", []) if isinstance(response, Mapping) else []
+        return [
+            {name: term_text(value) for name, value in row.items()}
+            for row in rows
+            if isinstance(row, Mapping)
+        ]
+
+    async def update(self, update: str) -> None:
+        await self._post(f"{self.route_prefix}/api/sparql/update", {"update": update})
+
     async def invoke_operation(self, operation_id: str, body: Mapping[str, Any]) -> Any:
         """Run a graph Operation through the engine's door. While Sophia Compute is not ready
         (502 or 503) wait and try again, up to ``compute_wait_seconds``, saying so."""
@@ -299,6 +313,20 @@ class GardenClient:
                 raise GardenError("Garden graph activation failed")
             await asyncio.sleep(0.25)
         raise GardenError("Garden graph activation timed out")
+
+
+def term_text(value: Any) -> str:
+    """An RDF term from a SELECT row as plain text."""
+    if isinstance(value, Mapping):
+        value = value.get("value", "")
+    text = str(value)
+    if text.startswith("<") and text.endswith(">"):
+        return text[1:-1]
+    if text.startswith('"'):
+        end = text.rfind('"')
+        if end > 0:
+            return json.loads(text[: end + 1]) if "\\" in text[: end + 1] else text[1:end]
+    return text
 
 
 def _error_code(payload: Any) -> str | None:

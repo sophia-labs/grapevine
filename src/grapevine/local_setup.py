@@ -127,6 +127,11 @@ class Reply:
     source: str
     execution: dict[str, Any]
     summary: str
+    operation_id: str = OPERATION_ID  # also the workflow's name
+
+    @property
+    def document_id(self) -> str:
+        return self.operation_id.replace(".", "-")
 
 
 def program_reply() -> Reply:
@@ -144,6 +149,19 @@ def program_reply() -> Reply:
         },
         "Answer a Grapevine mention (a program; no model)",
     )
+
+
+def program_text_reply(operation_id: str, text_js: str, summary: str) -> Reply:
+    """A program reply under its own Operation id whose text is the JavaScript expression
+    ``text_js`` (over ``trigger`` and ``policy``): for set-ups that need another Agent's reply."""
+    source = WORKFLOW_SOURCE.replace(
+        'name: "grapevine.respond"', f"name: {json.dumps(operation_id)}"
+    )
+    start = source.index("\t\ttext: ")
+    end = source.index(",\n\t},\n}", start)
+    source = source[:start] + "\t\ttext: " + text_js + source[end:]
+    base = program_reply()
+    return Reply("program", source, base.execution, summary, operation_id)
 
 
 def agent_reply(model: str) -> Reply:
@@ -172,31 +190,32 @@ def digest(source: str = WORKFLOW_SOURCE) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
-def workflow_uri(graph: str) -> str:
-    return f"urn:sophia:wf:{graph}:{WORKFLOW_NAME}"
+def workflow_uri(graph: str, name: str = WORKFLOW_NAME) -> str:
+    return f"urn:sophia:wf:{graph}:{name}"
 
 
 def ingest_records(
     graph: str, source_digest: str, reply: Reply | None = None
 ) -> list[dict[str, Any]]:
     reply = reply or program_reply()
-    operation = f"urn:mnemosyne:local:graph:{graph}:projection:api:operation:{OPERATION_ID}"
+    op = reply.operation_id
+    operation = f"urn:mnemosyne:local:graph:{graph}:projection:api:operation:{op}"
     return [
         {
             "kind": "Operation",
-            "localId": OPERATION_ID,
-            "operationId": OPERATION_ID,
+            "localId": op,
+            "operationId": op,
             "method": "POST",
-            "path": "/grapevine/respond",
+            "path": "/grapevine/" + op.replace(".", "/"),
             "summary": reply.summary,
         },
         {
             "kind": "WorkflowBinding",
-            "localId": OPERATION_ID,
-            "operationId": OPERATION_ID,
+            "localId": op,
+            "operationId": op,
             "bindsOperation": operation,
-            "bindsWorkflow": workflow_uri(graph),
-            "workflowName": WORKFLOW_NAME,
+            "bindsWorkflow": workflow_uri(graph, op),
+            "workflowName": op,
             "definitionDigest": source_digest,
             **reply.execution,
             "minimumRole": "editor",
@@ -295,7 +314,7 @@ async def local_setup(
                 "get_block",
                 {
                     "graphId": graph,
-                    "documentId": DOCUMENT_ID,
+                    "documentId": reply.document_id,
                     "blockId": BLOCK_ID,
                     "format": "text",
                 },
@@ -309,8 +328,8 @@ async def local_setup(
                 "write_document",
                 {
                     "graphId": graph,
-                    "document_id": DOCUMENT_ID,
-                    "title": "grapevine.respond (workflow)",
+                    "document_id": reply.document_id,
+                    "title": f"{reply.operation_id} (workflow)",
                     "tiptapJson": {
                         "type": "doc",
                         "content": [
@@ -327,7 +346,7 @@ async def local_setup(
                 "get_block",
                 {
                     "graphId": graph,
-                    "documentId": DOCUMENT_ID,
+                    "documentId": reply.document_id,
                     "blockId": BLOCK_ID,
                     "format": "text",
                 },
@@ -336,10 +355,10 @@ async def local_setup(
                 raise SetupError("the workflow source did not read back byte for byte")
 
         user_rdf = f"urn:mnemosyne:local:graph:{graph}:user:rdf"
-        subject = workflow_uri(graph)
-        block = f"urn:mnemosyne:local:graph:{graph}:doc:{DOCUMENT_ID}#{BLOCK_ID}"
+        subject = workflow_uri(graph, reply.operation_id)
+        block = f"urn:mnemosyne:local:graph:{graph}:doc:{reply.document_id}#{BLOCK_ID}"
         wanted = {
-            f"<{WF}name>": f'"{WORKFLOW_NAME}"',
+            f"<{WF}name>": json.dumps(reply.operation_id),
             f"<{WF}scriptBlock>": f"<{block}>",
             f"<{WF}scriptSha256>": f'"{source_digest}"',
         }

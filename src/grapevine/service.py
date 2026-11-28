@@ -11,9 +11,10 @@ from typing import Any
 
 from aiohttp import web
 
-from .agent_reply import AgentReplyPlan
+from .agent_reply import AgentReplyError, AgentReplyPlan
 from .api import GrapevineApi
 from .canonical import canonical_json, sha256_bytes
+from .conduct_gate import ConductGate
 from .config import Config
 from .conversation import ConversationBackend
 from .events import SourceEvent
@@ -100,6 +101,7 @@ class GrapevineService:
             else None
         )
         self._health_runner: web.AppRunner | None = None
+        self.conduct: ConductGate | None = None
         self.api = (
             GrapevineApi(config, self.ledger, on_source_commit=self._publish)
             if config.api_enabled
@@ -124,6 +126,14 @@ class GrapevineService:
                 self.config.gateway_base_url, token=self.config.gateway_service_token
             )
             self.garden = self._garden_client(owner)
+            if hasattr(self.backend, "thread_messages"):
+                # Agents who may address each other: conduct, read from the graph.
+                self.conduct = ConductGate(
+                    garden=self.garden,
+                    backend=self.backend,
+                    ledger=self.ledger,
+                    graph_id=self.config.graph_id,
+                )
         await self.backend.start()
         self.backend.check_bindings(self.config.agent_bindings)
         if self.garden is not None:
@@ -149,6 +159,14 @@ class GrapevineService:
 
     async def _on_commit(self, committed: list[SourceEvent], invoke: bool) -> None:
         await self._publish()
+        if invoke and committed and self.conduct is not None:
+            for event in committed:
+                try:
+                    target = self.backend.reply_target(event, self.config.message_targets)
+                except AgentReplyError:
+                    continue
+                if event.kind.endswith(".message.upsert"):
+                    await self.conduct.on_message(event, target)
         if invoke and committed:
             await self._invoke_agents(committed)
 
@@ -171,6 +189,10 @@ class GrapevineService:
         for event in events:
             for binding in self.backend.addressed(event, self.config.agent_bindings):
                 target = self.backend.reply_target(event, self.config.message_targets)
+                if self.conduct is not None and not await self.conduct.before(
+                    event, binding, target
+                ):
+                    continue
                 request = {
                     "definitionDocumentId": binding.definition_document_id,
                     "trigger": {
@@ -241,6 +263,10 @@ class GrapevineService:
                 if plan.disposition != "responded":
                     continue
                 assert plan.text is not None
+                if self.conduct is not None and not await self.conduct.after(
+                    event, binding, target, plan.text
+                ):
+                    continue
                 message_id = await self.backend.send_reply(target, binding, plan.text, event)
                 await asyncio.to_thread(
                     self.ledger.commit_agent_delivery,

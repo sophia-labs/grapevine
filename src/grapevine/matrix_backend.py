@@ -16,12 +16,14 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import re
 from typing import Any
 
 from aiohttp import web
 
 from .agent_reply import AgentReplyError
 from .canonical import canonical_json, sha256_bytes
+from .conduct import NOTICE_KEY, Message
 from .config import Config
 from .conversation import OnCommit
 from .events import SourceEvent
@@ -95,6 +97,9 @@ def normalize_matrix_event(
     )
     source.validate()
     return source
+
+
+USER_ID_RE = re.compile(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::[0-9]+)?")
 
 
 def _event(source: SourceEvent) -> dict[str, Any]:
@@ -266,16 +271,75 @@ class MatrixBackend:
             return ()
         raw = _event(event)
         sender = raw.get("sender")
-        if sender == self.sender_id or sender in self.agent_ids:
+        content = raw.get("content", {})
+        # Grapevine's own notices and its sender never trigger a turn. An Agent's message may
+        # address another Agent (conduct decides whether it gets a turn); never itself.
+        if sender == self.sender_id or not isinstance(content, dict) or NOTICE_KEY in content:
             return ()
-        mentions = raw.get("content", {}).get("m.mentions")
+        mentions = content.get("m.mentions")
         user_ids = mentions.get("user_ids", []) if isinstance(mentions, dict) else []
         named = {user_id for user_id in user_ids if isinstance(user_id, str)}
         return tuple(
             binding
             for binding in bindings
-            if isinstance(binding, MatrixAgent) and self.client.user_id(binding.localpart) in named
+            if isinstance(binding, MatrixAgent)
+            and self.client.user_id(binding.localpart) in named
+            and self.client.user_id(binding.localpart) != sender
         )
+
+    def agent_user(self, binding: Any) -> str:
+        return self.client.user_id(binding.localpart)
+
+    def thread_messages(self, events: list[SourceEvent], event: SourceEvent) -> list[Message]:
+        """The messages of ``event``'s thread, in order, as conduct sees them."""
+        root = thread_root(event)
+        room = _event(event).get("room_id")
+        found: list[Message] = []
+        for candidate in events:
+            if candidate.kind != "matrix.message.upsert":
+                continue
+            raw = candidate.payload.get("event")
+            if not isinstance(raw, dict) or raw.get("room_id") != room:
+                continue
+            if thread_root(candidate) != root:
+                continue
+            content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
+            mentions = content.get("m.mentions")
+            user_ids = mentions.get("user_ids", []) if isinstance(mentions, dict) else []
+            sender = str(raw.get("sender", ""))
+            found.append(
+                Message(
+                    event_id=str(raw.get("event_id")),
+                    sender=sender,
+                    at_ms=int(raw.get("origin_server_ts") or 0),
+                    text=str(content.get("body", "")),
+                    is_agent=sender in self.agent_ids,
+                    is_notice=sender == self.sender_id or NOTICE_KEY in content,
+                    mentions=frozenset(u for u in user_ids if isinstance(u, str)),
+                )
+            )
+        found.sort(key=lambda m: (m.at_ms, m.event_id))
+        return found
+
+    async def send_notice(
+        self, target: MessageTarget, text: str, event: SourceEvent, key: str
+    ) -> str:
+        """One plain line of Grapevine's own in the thread, from Grapevine's sender, marked as a
+        notice: it never counts as a turn and never triggers one."""
+        content = {
+            "msgtype": "m.notice",
+            "body": text,
+            NOTICE_KEY: key.split(":", 1)[0],
+            "m.mentions": {},
+            "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": target.topic,
+                "is_falling_back": True,
+                "m.in_reply_to": {"event_id": self.reply_to(event)},
+            },
+        }
+        txn_id = "gv-notice-" + sha256_bytes(f"{event.event_id}\0{key}".encode())[:40]
+        return await self.client.send(target.channel, txn_id, content)
 
     def reply_target(self, event: SourceEvent, targets: tuple[MessageTarget, ...]) -> MessageTarget:
         room_id = _event(event).get("room_id")
@@ -296,9 +360,20 @@ class MatrixBackend:
         self, target: MessageTarget, binding: Any, text: str, event: SourceEvent
     ) -> str:
         agent_id = self.client.user_id(binding.localpart)
+        # An Agent never mentions the whole room; the users it names in its text are mentioned
+        # (so another Agent it addresses is addressed), never itself.
+        text = re.sub(r"@room\b", "room", text)
+        named = sorted(
+            {
+                u
+                for u in USER_ID_RE.findall(text)
+                if u != agent_id and u.endswith(f":{self.settings.server_name}")
+            }
+        )
         content = {
             "msgtype": "m.text",
             "body": text,
+            "m.mentions": {"user_ids": named},
             "m.relates_to": {
                 "rel_type": "m.thread",
                 "event_id": target.topic,
