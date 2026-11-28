@@ -20,6 +20,15 @@ from .ledger import EventLedger
 from .projector import project
 from .zulip_backend import ZulipBackend
 
+
+def default_backend(config: Config, ledger: EventLedger, health: Any) -> ConversationBackend:
+    if config.backend == "matrix":
+        from .matrix_backend import MatrixBackend
+
+        return MatrixBackend(config, ledger, health)
+    return ZulipBackend(config, ledger, health)
+
+
 log = logging.getLogger(__name__)
 
 
@@ -53,7 +62,7 @@ class GrapevineService:
         self.config = config
         self.ledger = EventLedger(config.state_path)
         self.health = HealthState(ledger_events=self.ledger.count())
-        self.backend: ConversationBackend = backend or ZulipBackend(
+        self.backend: ConversationBackend = backend or default_backend(
             config, self.ledger, self.health
         )
         # The Zulip client, for callers that reach it directly (the browser API's identity broker
@@ -114,9 +123,14 @@ class GrapevineService:
 
     async def _publish(self) -> None:
         events = await asyncio.to_thread(self.ledger.events)
-        packet = await asyncio.to_thread(project, events, agent_bindings=self.config.agent_bindings)
+        if not events:
+            return  # nothing testified yet (a Matrix room with no history): nothing to project
+        # The Meaningful Object projection is Zulip's; Matrix testimony is published as source
+        # testimony, its objects not yet derived.
+        bindings = self.config.agent_bindings if self.backend.source == "zulip" else ()
+        packet = await asyncio.to_thread(project, events, agent_bindings=bindings)
         if self.garden is not None:
-            await self.garden.publish(events, packet)
+            await self.garden.publish(events, packet, source=self.backend.source)
         self.health.ledger_events = len(events)
         self.health.last_projection_subject = packet.subject
 
@@ -167,6 +181,7 @@ class GrapevineService:
                     event=event,
                     binding=binding,
                     target=target,
+                    reply_to=self.backend.reply_to(event),
                 )
                 await asyncio.to_thread(
                     self.ledger.record_agent_plan,
@@ -200,6 +215,9 @@ class GrapevineService:
         app.router.add_get("/readyz", health)
         if self.api is not None:
             self.api.install(app)
+        install = getattr(self.backend, "install", None)
+        if install is not None:
+            install(app)  # a backend the chat system pushes to (a Matrix application service)
         self._health_runner = web.AppRunner(app, access_log=None)
         await self._health_runner.setup()
         site = web.TCPSite(self._health_runner, self.config.health_host, self.config.health_port)

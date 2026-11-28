@@ -41,15 +41,20 @@ class RdfDiff:
         return ";\n".join(sections)
 
 
-def source_graph_iri(graph_id: str) -> str:
-    return f"urn:mnemosyne:local:graph:{graph_id}:source:zulip"
+def source_graph_iri(graph_id: str, source: str = "zulip") -> str:
+    """The append-only source lane: ``…:source:zulip``, or ``…:source:matrix`` for Matrix."""
+    if source not in {"zulip", "matrix"}:
+        raise ValueError(f"unknown Grapevine source lane: {source}")
+    return f"urn:mnemosyne:local:graph:{graph_id}:source:{source}"
 
 
 def derived_graph_iri(graph_id: str) -> str:
     return f"urn:mnemosyne:local:graph:{graph_id}:derived:grapevine"
 
 
-def materialize(events: Iterable[SourceEvent], packet: ProjectionPacket) -> RdfBundle:
+def materialize(
+    events: Iterable[SourceEvent], packet: ProjectionPacket, *, lane: str = "zulip"
+) -> RdfBundle:
     ordered = list(events)
     graph_id = str(packet.packet["graph_id"])
     source: set[str] = set()
@@ -57,7 +62,7 @@ def materialize(events: Iterable[SourceEvent], packet: ProjectionPacket) -> RdfB
         subject = event.source_ref
         source.update(
             {
-                _triple(subject, RDF_TYPE, f"{GV}ZulipSourceEvent", iri_object=True),
+                _triple(subject, RDF_TYPE, f"{GV}{lane.title()}SourceEvent", iri_object=True),
                 _triple(subject, f"{GV}eventId", event.event_id),
                 _triple(subject, f"{GV}kind", event.kind),
                 _triple(subject, f"{GV}nativeCursor", event.native_cursor),
@@ -82,7 +87,7 @@ def materialize(events: Iterable[SourceEvent], packet: ProjectionPacket) -> RdfB
     for record in packet.records:
         derived.update(_object_triples(record, packet.subject))
     return RdfBundle(
-        source_graph_iri=source_graph_iri(graph_id),
+        source_graph_iri=source_graph_iri(graph_id, lane),
         derived_graph_iri=derived_graph_iri(graph_id),
         source=frozenset(source),
         derived=frozenset(derived),

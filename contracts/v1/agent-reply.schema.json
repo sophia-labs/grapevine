@@ -17,7 +17,13 @@
         "agentRef": { "type": "string", "pattern": "^urn:" },
         "disposition": { "enum": ["responded", "no_action", "needs_human"] },
         "targetId": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "replyToMessageId": { "type": "integer", "minimum": 1 }
+        "replyToMessageId": {
+          "description": "The message a reply answers: a Zulip message id, or a Matrix event id.",
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "pattern": "^\\$[^\\s]{1,255}$" }
+          ]
+        }
       }
     },
     "responded": {

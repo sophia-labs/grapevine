@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from .identity import MessageTarget
+from .matrix_config import MatrixSettings
 from .projector import AgentBinding
 
 MODES = ("hosted", "local")
+BACKENDS = ("zulip", "matrix")
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,10 @@ class Config:
     api_internal_token: str
     zulip_jwt_secret: str
     message_targets: tuple[MessageTarget, ...]
+    # The conversation backend: Zulip (hosted and local) or, in local mode, a Matrix homeserver
+    # reached as an application service (``matrix`` holds its settings).
+    backend: str = "zulip"
+    matrix: MatrixSettings | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -183,7 +189,40 @@ class Config:
                 "updates (gardend service env set GRAPEVINE_ENGINE_TOKEN --service grapevine)"
             )
         hosted["GRAPEVINE_PUBLISH_ENABLED"] = "false"
+        backend = values.get("GRAPEVINE_BACKEND", "zulip") or "zulip"
+        if backend not in BACKENDS:
+            raise ValueError("GRAPEVINE_BACKEND must be zulip or matrix")
+        matrix = None
+        if backend == "matrix":
+            matrix = MatrixSettings.from_env(values)
+            for name in ("ZULIP_SITE", "ZULIP_EMAIL", "ZULIP_API_KEY"):
+                if values.get(name):
+                    raise ValueError(
+                        f"{name} is a Zulip setting; the Matrix backend does not use it"
+                    )
+            # The shared settings parser wants a Zulip site; the Matrix backend never uses it.
+            hosted.update(
+                {
+                    "ZULIP_SITE": "https://zulip.invalid",
+                    "ZULIP_EMAIL": "unused@zulip.invalid",
+                    "ZULIP_API_KEY": "unused",
+                    "GRAPEVINE_REALM_ID": matrix.server_name,
+                }
+            )
+            for name in ("GRAPEVINE_AGENT_BINDINGS_JSON", "GRAPEVINE_MESSAGE_TARGETS_JSON"):
+                hosted.pop(name, None)
         base = cls.from_env(hosted)
+        if matrix is not None:
+            base = dataclasses.replace(
+                base,
+                zulip_site="",
+                zulip_email="",
+                zulip_api_key="",
+                agent_bindings=matrix.agents,  # type: ignore[arg-type]
+                message_targets=matrix.rooms,
+                backend="matrix",
+                matrix=matrix,
+            )
         return dataclasses.replace(
             base,
             mode="local",

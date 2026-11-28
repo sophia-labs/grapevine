@@ -153,8 +153,9 @@ class GardenClient:
         packet: ProjectionPacket,
         *,
         dry_run: bool = False,
+        source: str = "zulip",
     ) -> PublishReceipt:
-        bundle = materialize(events, packet)
+        bundle = materialize(events, packet, lane=source)
         current_source = await self._survey(bundle.source_graph_iri)
         current_derived = await self._survey(bundle.derived_graph_iri)
         _assert_source_subjects_compatible(bundle, current_source)

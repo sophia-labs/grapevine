@@ -48,7 +48,7 @@ class AgentTurnReceipt:
     request_sha256: str
     state: str
     plan_sha256: str | None
-    zulip_message_id: int | None
+    zulip_message_id: int | str | None  # a Zulip message id, or another backend's message id
 
 
 class EventLedger:
@@ -135,6 +135,14 @@ class EventLedger:
                 ) STRICT
                 """
             )
+            # A reply's message id in a backend whose ids are not integers (a Matrix event id).
+            columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(agent_turns)")
+            }
+            if "delivered_message_ref" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN delivered_message_ref TEXT"
+                )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_source_order "
                 "ON source_events(witness, seq, event_id)"
@@ -274,6 +282,13 @@ class EventLedger:
             },
             now_ms=now_ms,
         )
+
+    def state(self, key: str) -> object | None:
+        """A backend's own durable state (for example an application-service transaction id)."""
+        return self._get_state(key)
+
+    def set_state(self, key: str, value: object, *, now_ms: int | None = None) -> None:
+        self._put_state(key, value, now_ms=now_ms)
 
     def clear_queue_cursor(self, *, now_ms: int | None = None) -> None:
         with self._lock, self._connection:
@@ -466,18 +481,22 @@ class EventLedger:
         *,
         event_id: str,
         agent_ref: str,
-        zulip_message_id: int,
+        zulip_message_id: int | str,
         now_ms: int | None = None,
     ) -> AgentTurnReceipt:
         timestamp = now_ms or int(time.time() * 1000)
+        # A Zulip message id is an integer; another backend's (a Matrix event id) is text.
+        number = zulip_message_id if isinstance(zulip_message_id, int) else None
+        reference = None if isinstance(zulip_message_id, int) else str(zulip_message_id)
         with self._lock, self._connection:
             changed = self._connection.execute(
                 """
                 UPDATE agent_turns
-                SET state = 'sent', zulip_message_id = ?, updated_at_ms = ?
+                SET state = 'sent', zulip_message_id = ?, delivered_message_ref = ?,
+                    updated_at_ms = ?
                 WHERE event_id = ? AND agent_ref = ? AND state = 'planned'
                 """,
-                (zulip_message_id, timestamp, event_id, agent_ref),
+                (number, reference, timestamp, event_id, agent_ref),
             ).rowcount
             if changed != 1:
                 existing = self.get_agent_turn(event_id, agent_ref)
@@ -535,5 +554,7 @@ def _agent_turn_receipt(row: sqlite3.Row) -> AgentTurnReceipt:
         row["request_sha256"],
         row["state"],
         row["plan_sha256"],
-        row["zulip_message_id"],
+        row["zulip_message_id"]
+        if row["zulip_message_id"] is not None
+        else row["delivered_message_ref"],
     )
