@@ -1,0 +1,496 @@
+"""Local chat, end to end, under the engine's own supervisor: what a person would have.
+
+    uv run python scripts/local_chat_run.py --gardend /path/to/gardend --tuwunel /path/to/tuwunel
+
+It makes a throwaway Sophia home, places the ``matrix`` and ``grapevine`` services in a services
+folder, starts the engine on a free loopback port, turns both services on the way a person would
+(``gardend service env set``, ``gardend service enable``), and then talks as the owner's Matrix
+client: signs in with the first-run password, finds the space and its room, mentions the Agent,
+and reads the thread. It checks that the message became testimony in the local graph (a SPARQL
+query through the engine's door), crashes each service once and watches the engine restart it,
+stops the engine and checks that nothing it started is left. Each step prints what it saw.
+
+The Agent's Operation is answered by a stand-in (``scripts/operation_standin.py``): on engine r8e
+an Operation the engine can execute cannot be published into a graph yet. The run says so.
+
+Nothing listens beyond 127.0.0.1; the homeserver's federation and outbound lookups are off. The
+home is deleted at the end unless ``--keep`` is given.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENT_LOCALPART = "_grapevine_sophia"
+
+
+class RunError(RuntimeError):
+    pass
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def http(
+    method: str, url: str, body: Any = None, token: str | None = None, timeout: float = 30
+) -> tuple[int, Any]:
+    headers = {"accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["content-type"] = "application/json"
+        data = json.dumps(body).encode()
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with LOOPBACK.open(request, timeout=timeout) as response:
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        try:
+            return error.code, json.loads(raw) if raw else None
+        except ValueError:
+            return error.code, raw.decode(errors="replace")
+    except (urllib.error.URLError, OSError) as error:
+        return 0, str(error)
+
+
+# Every address here is on 127.0.0.1: never through a proxy from the environment.
+LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def until(what: str, check: Callable[[], Any], within: float = 60, every: float = 0.25) -> Any:
+    deadline = time.monotonic() + within
+    while True:
+        value = check()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise RunError(f"timed out waiting for {what}")
+        time.sleep(every)
+
+
+def descendants(pid: int) -> list[int]:
+    """Every live process below ``pid`` (Linux /proc)."""
+    found: list[int] = []
+    stack = [pid]
+    while stack:
+        current = stack.pop()
+        for task in Path(f"/proc/{current}/task").glob("*"):
+            try:
+                children = (task / "children").read_text().split()
+            except OSError:
+                continue
+            for child in map(int, children):
+                found.append(child)
+                stack.append(child)
+    return found
+
+
+def alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def processes_under(path: Path) -> list[str]:
+    """Live processes whose command line names ``path`` (this run's own folder)."""
+    lines = []
+    needle = str(path).encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in command and alive(int(entry.name)):
+            lines.append(f"{entry.name} {command.replace(b'\0', b' ').decode(errors='replace')}")
+    return lines
+
+
+def lay_out_services(services: Path, tuwunel: Path) -> None:
+    """The two service folders a release would carry, with Grapevine run from this checkout."""
+    python = sys.executable
+    for service_id in ("matrix", "grapevine"):
+        folder = services / service_id
+        (folder / "bin").mkdir(parents=True)
+        shutil.copy(ROOT / "services" / service_id / "service.json", folder / "service.json")
+    launcher = services / "matrix" / "bin" / "grapevine"
+    launcher.write_text(f'#!/bin/sh\nexec "{python}" -m grapevine.cli "$@"\n')
+    standin = services / "grapevine" / "bin" / "grapevine"
+    standin.write_text(
+        f'#!/bin/sh\nexec "{python}" "{ROOT / "scripts" / "operation_standin.py"}"\n'
+    )
+    for path in (launcher, standin):
+        path.chmod(0o700)
+    (services / "matrix" / "bin" / "tuwunel").symlink_to(tuwunel.resolve())
+
+
+def run(
+    gardend: Path, tuwunel: Path, workdir: Path, say: Callable[[str], None] = print
+) -> dict[str, Any]:
+    """The whole run; returns what it saw. Raises RunError on the first thing that fails."""
+    seen: dict[str, Any] = {"pids": {}}
+    home = workdir / "home"
+    services = workdir / "services"
+    lay_out_services(services, tuwunel)
+    say(f"1. services folder {services}: matrix/ and grapevine/ (service.json, bin/)")
+
+    port = free_port()
+    engine_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(workdir),
+        "GARDEN_SERVICES_DIR": str(services),
+    }
+    log = open(workdir / "engine.log", "wb")  # noqa: SIM115 (closed in finally)
+    engine = subprocess.Popen(
+        [str(gardend), "serve", "--profile", str(home), "--port", str(port)],
+        env=engine_env,
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    seen["pids"]["engine"] = engine.pid
+    url = f"http://127.0.0.1:{port}"
+    started: dict[str, set[int]] = {"matrix": set(), "grapevine": set()}
+
+    def cli(*args: str, stdin: str | None = None) -> str:
+        done = subprocess.run(
+            [str(gardend), *args, "--profile", str(home)],
+            env=engine_env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if done.returncode != 0:
+            raise RunError(f"gardend {' '.join(args)}: {done.stderr.strip()}")
+        return done.stdout.strip()
+
+    key = ""
+    try:
+        until(
+            "the engine",
+            lambda: (
+                (home / "selfhost-key.json").exists() and http("GET", f"{url}/health")[0] == 200
+            ),
+        )
+        key = json.loads((home / "selfhost-key.json").read_text())["key"]
+        say(f"2. engine pid {engine.pid} on {url}, profile {home}")
+
+        def status(service_id: str) -> dict[str, Any]:
+            code, body = http("GET", f"{url}/api/services/{service_id}/status", token=key)
+            if code != 200:
+                raise RunError(f"status of {service_id}: {code} {body}")
+            if body.get("pid"):
+                started[service_id].add(int(body["pid"]))
+            return body
+
+        before = {sid: status(sid) for sid in ("matrix", "grapevine")}
+        say(
+            "3. configured, not started: "
+            + ", ".join(f"{sid} {b.get('state')}" for sid, b in before.items())
+        )
+
+        code, _ = http(
+            "POST", f"{url}/graphs", {"graph_id": "grapevine", "title": "Grapevine"}, token=key
+        )
+        if code >= 300:
+            raise RunError(f"create graph: {code}")
+        until(
+            "the graph",
+            lambda: (
+                http("POST", f"{url}/o/user:owner/g/grapevine/activate", {}, token=key)[0] == 200
+            ),
+        )
+        minted = json.loads(
+            cli(
+                "token",
+                "create",
+                "--label",
+                "grapevine",
+                "--grant",
+                "session-all",
+                "--graph",
+                "grapevine",
+                "--json",
+            )
+        )
+        token = minted["token"]
+        client_port = free_port()
+        cli(
+            "service",
+            "env",
+            "set",
+            "GRAPEVINE_ENGINE_TOKEN",
+            "--service",
+            "grapevine",
+            stdin=token + "\n",
+        )
+        cli(
+            "service",
+            "env",
+            "set",
+            "MATRIX_CLIENT_PORT",
+            "--service",
+            "matrix",
+            stdin=f"{client_port}\n",
+        )
+        names = cli("service", "env", "list", "--service", "grapevine")
+        say(f"4. graph grapevine; a token for it only; service env (names only): {names!r}")
+
+        cli("service", "enable", "matrix")
+        cli("service", "enable", "grapevine")
+        matrix_dir = home / "services" / "matrix"
+        until("provisioning", lambda: (matrix_dir / "provisioned.json").exists(), within=120)
+        running = until(
+            "both services running",
+            lambda: all(status(s).get("state") == "running" for s in ("matrix", "grapevine")),
+            within=120,
+        )
+        assert running
+        grapevine_health = until(
+            "Grapevine ready",
+            lambda: (lambda r: r[1] if r[0] == 200 and (r[1] or {}).get("ready") else None)(
+                http("GET", f"{url}/services/grapevine/healthz", token=key)
+            ),
+            within=120,
+        )
+        homeserver_health = http("GET", f"{url}/services/matrix/_matrix/client/versions", token=key)
+        seen["pids"]["matrix"] = status("matrix")["pid"]
+        seen["pids"]["grapevine"] = status("grapevine")["pid"]
+        seen["pids"]["tuwunel"] = descendants(seen["pids"]["matrix"])
+        say(
+            f"5. enabled and running: matrix pid {seen['pids']['matrix']} (homeserver "
+            f"{seen['pids']['tuwunel']}), grapevine pid {seen['pids']['grapevine']}; "
+            f"health through the engine: matrix {homeserver_health[0]}, "
+            f"grapevine ready={grapevine_health.get('ready')}"
+        )
+
+        owner = json.loads((matrix_dir / "owner.json").read_text())
+        client = f"http://127.0.0.1:{client_port}"
+        code, login = http(
+            "POST",
+            f"{client}/_matrix/client/v3/login",
+            {
+                "type": "m.login.password",
+                "identifier": {"type": "m.id.user", "user": owner["user_id"]},
+                "password": owner["password"],
+            },
+        )
+        if code != 200:
+            raise RunError(f"owner login: {code} {login}")
+        access = login["access_token"]
+        server = owner["user_id"].split(":", 1)[1]
+        agent = f"@{AGENT_LOCALPART}:{server}"
+        rooms = http("GET", f"{client}/_matrix/client/v3/joined_rooms", token=access)[1]
+        space = room = None
+        for room_id in rooms["joined_rooms"]:
+            state = http(
+                "GET",
+                f"{client}/_matrix/client/v3/rooms/{quote(room_id, safe='')}/state",
+                token=access,
+            )[1]
+            for event in state:
+                if event["type"] == "m.room.create" and event["content"].get("type") == "m.space":
+                    space = room_id
+                    children = [e["state_key"] for e in state if e["type"] == "m.space.child"]
+                    room = children[0] if children else None
+        if not (space and room):
+            raise RunError(f"no space with a room among {rooms}")
+        members = http(
+            "GET",
+            f"{client}/_matrix/client/v3/rooms/{quote(room, safe='')}/joined_members",
+            token=access,
+        )[1]["joined"]
+        say(
+            f"6. signed in as {owner['user_id']} at {client}; space {space}, room {room}; "
+            f"members {sorted(members)}"
+        )
+
+        def ask(text: str, txn: str) -> tuple[str, dict[str, Any]]:
+            code, sent = http(
+                "PUT",
+                f"{client}/_matrix/client/v3/rooms/{quote(room, safe='')}"
+                f"/send/m.room.message/{txn}",
+                {"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": [agent]}},
+                token=access,
+            )
+            if code != 200:
+                raise RunError(f"send: {code} {sent}")
+            asked = sent["event_id"]
+
+            def reply() -> dict[str, Any] | None:
+                code, thread = http(
+                    "GET",
+                    f"{client}/_matrix/client/v1/rooms/{quote(room, safe='')}/relations/"
+                    f"{quote(asked, safe='')}/m.thread",
+                    token=access,
+                )
+                if code != 200:
+                    return None
+                return next((e for e in thread["chunk"] if e["sender"] == agent), None)
+
+            return asked, until(f"the Agent's reply to {asked}", reply, within=60)
+
+        asked, answer = ask("Sophia, is the fence holding?", "ask-1")
+        seen["asked"], seen["reply"] = asked, answer
+        say(
+            f"7. sent {asked} mentioning {agent}; in its thread, from {answer['sender']}: "
+            f"{answer['content']['body']!r}"
+        )
+
+        lane = "urn:mnemosyne:local:graph:grapevine:source:matrix"
+
+        def testimony() -> list[str] | None:
+            code, body = http(
+                "POST",
+                f"{url}/o/user:owner/g/grapevine/api/sparql/query",
+                {
+                    "query": "SELECT ?id WHERE { GRAPH <" + lane + "> { ?s "
+                    "<http://mnemosyne.dev/grapevine#eventId> ?id ; "
+                    "<http://mnemosyne.dev/grapevine#nativeCursor> ?cursor . "
+                    f'FILTER(STRENDS(STR(?cursor), ":event:{asked}")) }} }}'
+                },
+                token=token,
+            )
+            return body["rows"] if code == 200 and body.get("rows") else None
+
+        rows = until("the testimony", testimony, within=60)
+        seen["testimony_rows"] = len(rows)
+        say(f"8. through the door, with Grapevine's token: {len(rows)} source event(s) in {lane}")
+
+        log_tail = http("GET", f"{url}/api/services/grapevine/logs?tail=200", token=key)[1]
+        standin_lines = [
+            line.get("line", line) if isinstance(line, dict) else line
+            for line in (log_tail.get("lines") or log_tail.get("logs") or [])
+            if "operation route answered" in json.dumps(line)
+        ]
+        seen["engine_operation_answer"] = standin_lines[-1] if standin_lines else None
+        say(
+            "9. the engine's operation route said (stand-in answered): "
+            f"{seen['engine_operation_answer']}"
+        )
+
+        for victim in ("matrix", "grapevine"):
+            old = status(victim)
+            os.kill(int(old["pid"]), signal.SIGKILL)
+            fresh = until(
+                f"{victim} restarted",
+                lambda v=victim, o=old: (
+                    lambda s: (
+                        s if s.get("state") == "running" and s.get("pid") != o["pid"] else None
+                    )
+                )(status(v)),
+                within=90,
+            )
+            if victim == "matrix":
+                leftovers = [p for p in seen["pids"]["tuwunel"] if alive(p)]
+                if leftovers:
+                    raise RunError(f"the old homeserver outlived its service: {leftovers}")
+                until(
+                    "the homeserver back on the client port",
+                    lambda: http("GET", f"{client}/_matrix/client/versions")[0] == 200,
+                    within=90,
+                )
+                seen["pids"]["tuwunel"] = descendants(int(fresh["pid"]))
+            until(
+                "Grapevine ready again",
+                lambda: (lambda r: r[0] == 200 and (r[1] or {}).get("ready"))(
+                    http("GET", f"{url}/services/grapevine/healthz", token=key)
+                ),
+                within=120,
+            )
+            again, answer = ask(f"Sophia, still there after the {victim} crash?", f"ask-{victim}")
+            seen[f"after_{victim}_crash"] = {
+                "old_pid": old["pid"],
+                "new_pid": fresh["pid"],
+                "restarts": fresh.get("restarts"),
+                "reply": answer["content"]["body"],
+            }
+            say(
+                f"10. killed {victim} (pid {old['pid']}, SIGKILL); the engine restarted it as pid "
+                f"{fresh['pid']} (restarts {fresh.get('restarts')}); asked again ({again}), "
+                f"the Agent answered in the thread"
+            )
+    except Exception:
+        if key:
+            for service_id in ("matrix", "grapevine"):
+                code, body = http("GET", f"{url}/api/services/{service_id}/logs?tail=30", token=key)
+                say(f"   {service_id} log ({code}): {json.dumps(body)[-3000:]}")
+        raise
+    finally:
+        engine_tree = [engine.pid, *descendants(engine.pid)] if engine.poll() is None else []
+        if engine.poll() is None:
+            engine.send_signal(signal.SIGTERM)
+            try:
+                engine.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(engine.pid, signal.SIGKILL)
+                engine.wait(timeout=10)
+        log.close()
+        seen["engine_exit"] = engine.returncode
+        time.sleep(0.5)
+        seen["left_running"] = [pid for pid in engine_tree if alive(pid)]
+        seen["left_by_path"] = processes_under(workdir)
+        seen["all_service_pids"] = {k: sorted(v) for k, v in started.items()}
+        say(
+            f"11. stopped the engine (SIGTERM, exit {engine.returncode}); of the "
+            f"{len(engine_tree)} processes it ran, still alive: {seen['left_running'] or 'none'}; "
+            f"processes naming this run's folder: {seen['left_by_path'] or 'none'}"
+        )
+    on_disk = sorted(
+        str(path.relative_to(home))
+        for path in (home / "services").rglob("*")
+        if path.is_file() and "database" not in path.parts
+    )
+    seen["on_disk"] = on_disk
+    say(f"12. left in the home (the homeserver's database aside): {on_disk}")
+    return seen
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--gardend", type=Path, required=True)
+    parser.add_argument("--tuwunel", type=Path, required=True)
+    parser.add_argument("--keep", action="store_true", help="keep the throwaway home")
+    args = parser.parse_args()
+    workdir = Path(tempfile.mkdtemp(prefix="gv-chat-", dir="/tmp"))
+    try:
+        seen = run(args.gardend, args.tuwunel, workdir)
+    except Exception as error:
+        print(f"FAILED: {error!r}; the run's folder is kept: {workdir}")
+        return 1
+    if not args.keep:
+        shutil.rmtree(workdir, ignore_errors=True)
+    ok = not seen["left_running"] and not seen["left_by_path"]
+    print("OK" if ok else "FAILED: something outlived the engine")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
