@@ -1,0 +1,12 @@
+{
+  "serviceId": "grapevine",
+  "displayName": "Grapevine",
+  "command": "bin/grapevine",
+  "args": ["serve"],
+  "workingDir": ".",
+  "autostart": false,
+  "healthPath": "/healthz",
+  "proxyMount": "/services/grapevine",
+  "memberAccess": "none",
+  "env": [{ "name": "GRAPEVINE_MODE", "value": "local" }]
+}

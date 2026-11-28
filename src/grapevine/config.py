@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,9 +11,20 @@ from typing import Any
 from .identity import MessageTarget
 from .projector import AgentBinding
 
+MODES = ("hosted", "local")
+
 
 @dataclass(frozen=True)
 class Config:
+    """Grapevine's settings.
+
+    ``mode`` is ``hosted`` (the cloud-2 edge, the default) or ``local``: a service of one
+    local engine, which starts it with ``PORT``, ``DATA_DIR`` and ``GARDEN_LOOPBACK_API_URL``.
+    In local mode there is no Cognito, no account linking and no browser API; the graph's
+    owner is read from the engine's ``/me/capabilities``; no on-behalf-of identity is sent.
+    """
+
+    mode: str
     zulip_site: str
     zulip_email: str
     zulip_api_key: str
@@ -37,6 +50,11 @@ class Config:
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
         values = os.environ if env is None else env
+        mode = values.get("GRAPEVINE_MODE", "hosted") or "hosted"
+        if mode not in MODES:
+            raise ValueError("GRAPEVINE_MODE must be hosted or local")
+        if mode == "local":
+            return cls._local(values)
         site = _required(values, "ZULIP_SITE").rstrip("/")
         email = _required(values, "ZULIP_EMAIL")
         api_key = _required(values, "ZULIP_API_KEY")
@@ -98,6 +116,7 @@ class Config:
             if not message_targets:
                 raise ValueError("enabled Grapevine API requires at least one message target")
         return cls(
+            mode="hosted",
             zulip_site=site,
             zulip_email=email,
             zulip_api_key=api_key,
@@ -119,6 +138,61 @@ class Config:
             api_internal_token=api_internal_token,
             zulip_jwt_secret=zulip_jwt_secret,
             message_targets=message_targets,
+        )
+
+    @classmethod
+    def _local(cls, values: Mapping[str, str]) -> Config:
+        """Local mode: everything the engine injects is used, everything cloud-only is refused."""
+        for name in (
+            "GRAPEVINE_API_ENABLED",
+            "GRAPEVINE_ZULIP_JWT_SECRET",
+            "GRAPEVINE_API_INTERNAL_TOKEN",
+            "GRAPEVINE_ON_BEHALF_OF",
+            "MNEMOSYNE_GATEWAY_BASE_URL",
+        ):
+            if values.get(name) and not (
+                name == "GRAPEVINE_API_ENABLED" and not _boolean(values.get(name), default=False)
+            ):
+                raise ValueError(f"{name} is a hosted setting; local Grapevine does not use it")
+        hosted = {
+            key: value
+            for key, value in values.items()
+            if key not in {"GRAPEVINE_MODE", "GRAPEVINE_PUBLISH_ENABLED"}
+        }
+        data_dir = values.get("DATA_DIR", "")
+        if not values.get("GRAPEVINE_STATE_PATH"):
+            if not data_dir:
+                raise ValueError(
+                    "local Grapevine needs DATA_DIR (the engine sets it) or GRAPEVINE_STATE_PATH"
+                )
+            hosted["GRAPEVINE_STATE_PATH"] = str(Path(data_dir) / "grapevine.sqlite")
+        if values.get("PORT") and not values.get("GRAPEVINE_HEALTH_PORT"):
+            hosted["GRAPEVINE_HEALTH_PORT"] = values["PORT"]
+        if values.get("GARDEN_SERVICE_HOST") and not values.get("GRAPEVINE_HEALTH_HOST"):
+            hosted["GRAPEVINE_HEALTH_HOST"] = values["GARDEN_SERVICE_HOST"]
+        engine = values.get("GARDEN_LOOPBACK_API_URL", "")
+        token = values.get("GRAPEVINE_ENGINE_TOKEN", "")
+        publish = _boolean(values.get("GRAPEVINE_PUBLISH_ENABLED"), default=True)
+        if publish and not engine:
+            raise ValueError(
+                "local Grapevine publishes through GARDEN_LOOPBACK_API_URL (the engine sets it)"
+            )
+        if publish and not token:
+            raise ValueError(
+                "local Grapevine needs GRAPEVINE_ENGINE_TOKEN, an engine token with RDF "
+                "updates (gardend service env set GRAPEVINE_ENGINE_TOKEN --service grapevine)"
+            )
+        hosted["GRAPEVINE_PUBLISH_ENABLED"] = "false"
+        base = cls.from_env(hosted)
+        return dataclasses.replace(
+            base,
+            mode="local",
+            publish_enabled=publish,
+            gateway_base_url=engine,
+            gateway_service_token=token,
+            graph_owner="",
+            on_behalf_of="",
+            api_enabled=False,
         )
 
 

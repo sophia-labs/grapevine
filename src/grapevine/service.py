@@ -62,15 +62,11 @@ class GrapevineService:
             email=config.zulip_email,
             api_key=config.zulip_api_key,
         )
+        # Hosted: the owner and on-behalf-of identity are configured. Local: the owner is
+        # the engine's, read at start (run), and no on-behalf-of identity is sent.
         self.garden = (
-            GardenClient(
-                config.gateway_base_url,
-                service_token=config.gateway_service_token,
-                on_behalf_of=config.on_behalf_of,
-                owner_principal=config.graph_owner,
-                graph_id=config.graph_id,
-            )
-            if config.publish_enabled
+            self._garden_client(config.graph_owner)
+            if config.publish_enabled and config.mode == "hosted"
             else None
         )
         self._health_runner: web.AppRunner | None = None
@@ -80,9 +76,23 @@ class GrapevineService:
             else None
         )
 
+    def _garden_client(self, owner: str) -> GardenClient:
+        return GardenClient(
+            self.config.gateway_base_url,
+            service_token=self.config.gateway_service_token,
+            on_behalf_of=self.config.on_behalf_of if self.config.mode == "hosted" else None,
+            owner_principal=owner,
+            graph_id=self.config.graph_id,
+        )
+
     async def run(self, stop: asyncio.Event | None = None) -> None:
         stop = stop or asyncio.Event()
         await self._start_health()
+        if self.config.publish_enabled and self.config.mode == "local":
+            owner = await GardenClient.local_owner(
+                self.config.gateway_base_url, token=self.config.gateway_service_token
+            )
+            self.garden = self._garden_client(owner)
         await self.zulip.start()
         own_user = await self.zulip.get_own_user()
         own_user_id = own_user.get("user_id")

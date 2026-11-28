@@ -40,7 +40,7 @@ class GardenClient:
         base_url: str,
         *,
         service_token: str,
-        on_behalf_of: str,
+        on_behalf_of: str | None,
         owner_principal: str,
         graph_id: str,
         activation_timeout_seconds: float = 300,
@@ -52,7 +52,8 @@ class GardenClient:
             raise ValueError("Garden service token is required")
         if not OWNER_RE.fullmatch(owner_principal):
             raise ValueError("graph owner principal is invalid")
-        if not ON_BEHALF_RE.fullmatch(on_behalf_of):
+        # None: a local engine. The bearer is the identity; no on-behalf-of header is sent.
+        if on_behalf_of is not None and not ON_BEHALF_RE.fullmatch(on_behalf_of):
             raise ValueError("on-behalf-of identity is invalid")
         self.base_url = base_url.rstrip("/")
         self.owner_principal = owner_principal
@@ -61,13 +62,42 @@ class GardenClient:
         self.activation_timeout_seconds = activation_timeout_seconds
         self._headers = {
             "authorization": f"Bearer {service_token}",
-            "x-pn-on-behalf-of": on_behalf_of,
             "accept": "application/json",
             "content-type": "application/json",
             "user-agent": "Sophia-Grapevine/0.1",
         }
+        if on_behalf_of is not None:
+            self._headers["x-pn-on-behalf-of"] = on_behalf_of
         self._session = session
         self._owns_session = session is None
+
+    @staticmethod
+    async def local_owner(
+        base_url: str, *, token: str, session: aiohttp.ClientSession | None = None
+    ) -> str:
+        """The owner of every graph on a local engine: ``subject`` of ``/me/capabilities``."""
+        if not base_url.startswith("http://127.0.0.1"):
+            raise ValueError("a local engine is reached on loopback")
+        own = session is None
+        client = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        try:
+            async with client.get(
+                f"{base_url.rstrip('/')}/me/capabilities",
+                headers={"authorization": f"Bearer {token}", "accept": "application/json"},
+            ) as response:
+                payload = await _json_response(response)
+                if response.status >= 400:
+                    raise GardenError(f"GET /me/capabilities returned HTTP {response.status}")
+        finally:
+            if own:
+                await client.close()
+        subject = payload.get("subject") if isinstance(payload, Mapping) else None
+        engine = payload.get("engine") if isinstance(payload, Mapping) else None
+        if not isinstance(engine, Mapping) or engine.get("kind") != "local":
+            raise GardenError("the engine at GARDEN_LOOPBACK_API_URL is not a local engine")
+        if not isinstance(subject, str) or not OWNER_RE.fullmatch(subject):
+            raise GardenError("the local engine named no owner principal")
+        return subject
 
     async def __aenter__(self) -> GardenClient:
         await self.start()
