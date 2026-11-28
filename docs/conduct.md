@@ -37,9 +37,12 @@ Rule sets are attached to three kinds of subject:
 | a room | `urn:sophia:grapevine:room:<target id>`; the target id is the room's `id` in Grapevine's room settings (`general` for the room the first run makes) |
 | an Agent | its agent reference (`agentRef` in Grapevine's Agent settings, e.g. `urn:sophia:agent:sophia`) |
 
-The triples may be in any named graph of the chat's graph. The owner keeps them in
-`…:user:rdf`. The `rdf:type` is not required; `gv:conduct` and the rule predicates are what
-Grapevine reads.
+Grapevine reads the rules from the owner's named graph only:
+`urn:mnemosyne:local:graph:<graph id>:user:rdf`. Both the `gv:conduct` links and the rule values
+must be there; a link or a set in any other named graph is not read. Services write to graphs of
+their own (Grapevine its testimony and trips, Sophia Compute its run records in
+`…:projection:session`), and nothing a service can write may open a thread wider. The
+`rdf:type` is not required; `gv:conduct` and the rule predicates are what Grapevine reads.
 
 A value a rule cannot have is ignored, and that rule stays at its default: a level that is not one
 of the three, a negative number, or an unknown predicate. A typo never opens a thread wider than the

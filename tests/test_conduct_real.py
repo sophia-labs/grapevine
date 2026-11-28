@@ -24,6 +24,7 @@ from fake_homeserver import FakeHomeserver, Registration
 
 from grapevine.conduct_gate import home_iri, room_iri, trips_graph
 from grapevine.config import Config
+from grapevine.garden import term_text
 from grapevine.local_setup import local_setup, program_text_reply
 from grapevine.service import GrapevineService
 
@@ -421,3 +422,45 @@ async def test_stop_from_a_person_ends_it_at_once_and_notices_never_trigger(stac
     assert len(chat.agent_turns(root)) == stopped_at, "nothing answered the notice"
     kept = [t for t in await trips(engine) if t["thread"] == root]
     assert [t["rule"] for t in kept] == ["stop"]
+
+
+async def test_rules_planted_outside_the_owner_graph_never_loosen_the_breaker(stack):
+    """The owner's home set says only "no pause"; every other rule is the default (four
+    volleys). Wide-open sets for the home, the room and both Agents, written into another named
+    graph of the chat's graph, would be read as given values and open the thread: they change
+    nothing. Sophia Compute's ``:projection:session`` is a reserved graph: the SPARQL door
+    refuses it even to the owner (only the engine's consented lane writes there), so it is
+    planted in the unit test (test_conduct_gate.py)."""
+    engine, chat, _ = stack
+    await set_conduct(engine, home_iri("grapevine"), HOUSE, {"minSecondsBetweenTurns": 0})
+    loose = (
+        f"<{GV}maxPairVolleys> 30 ; <{GV}maxAgentTurnsWithoutPerson> 30 ; "
+        f'<{GV}agentsMayAddressAgents> "always" ; <{GV}minSecondsBetweenTurns> 0'
+    )
+    subjects = (home_iri("grapevine"), room_iri("general"), AGENT_A, AGENT_B)
+    triples = " ".join(
+        f"<{subject}> <{GV}conduct> <urn:planted:{n}> . <urn:planted:{n}> {loose} ."
+        for n, subject in enumerate(subjects)
+    )
+
+    def plant(graph: str) -> str:
+        return (
+            f"INSERT DATA {{ GRAPH <{graph}> {{ {triples} <{HOUSE}> <{GV}maxPairVolleys> 30 . }} }}"
+        )
+
+    session = "urn:mnemosyne:local:graph:grapevine:projection:session"
+    status, body = await engine.call(
+        "POST", "/o/user:owner/g/grapevine/api/sparql/update", {"update": plant(session)}
+    )
+    assert status == 400 and "reserved" in body.get("error", ""), (status, body)
+    elsewhere = "urn:example:elsewhere"
+    await engine.owner_update(plant(elsewhere))
+    seen = await engine.select(
+        f"SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?s <{GV}maxPairVolleys> 30 }} }}"
+    )
+    assert {term_text(row["g"]) for row in seen} == {elsewhere}, "the loose sets are there"
+    root = await start_volley(chat)
+    await chat.settle(root)
+    assert [t["sender"] for t in chat.agent_turns(root)] == [A, B, A, B]
+    kept = [t for t in await trips(engine) if t["thread"] == root]
+    assert len(kept) == 1 and kept[0]["rule"] == "maxPairVolleys" and kept[0]["limit"] == "4"

@@ -35,6 +35,13 @@ def home_iri(graph_id: str) -> str:
     return f"urn:mnemosyne:local:graph:{graph_id}"
 
 
+def owner_graph(graph_id: str) -> str:
+    """The owner's named graph of the chat's graph: the one place conduct rules are read from.
+    Services write to graphs of their own (Grapevine's testimony, Sophia Compute's run records in
+    ``:projection:session``); none of those may loosen a rule."""
+    return f"urn:mnemosyne:local:graph:{graph_id}:user:rdf"
+
+
 def room_iri(target_id: str) -> str:
     return f"urn:sophia:grapevine:room:{target_id}"
 
@@ -61,13 +68,15 @@ class ConductGate:
         self.graph_id = graph_id
 
     async def rules(self, target: MessageTarget, agent_ref: str) -> Conduct:
-        """The rules for this Agent in this room, read from the graph now: the home's (else the
-        built-in defaults), the room's and the Agent's own, strictest value of each."""
+        """The rules for this Agent in this room, read from the owner's named graph now: the
+        home's (else the built-in defaults), the room's and the Agent's own, strictest value of
+        each. Both the ``gv:conduct`` links and the rule values come from that one graph: a rule
+        set or a link anywhere else (a service's graph) is not read."""
         home, room = home_iri(self.graph_id), room_iri(target.target_id)
         rows = await self.garden.select(
             "SELECT ?subject ?p ?o WHERE { "
             f"VALUES ?subject {{ <{home}> <{room}> <{agent_ref}> }} "
-            f"GRAPH ?g {{ ?subject <{GV}conduct> ?c }} GRAPH ?h {{ ?c ?p ?o }} }}"
+            f"GRAPH <{owner_graph(self.graph_id)}> {{ ?subject <{GV}conduct> ?c . ?c ?p ?o }} }}"
         )
         pairs: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for row in rows:
