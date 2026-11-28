@@ -107,7 +107,12 @@ def prepare(env: Mapping[str, str]) -> _Prepared:
         raise RuntimeError("the local homeserver listens on 127.0.0.1 only")
     binary = Path(env.get("TUWUNEL_BIN", "bin/tuwunel")).resolve()
     if not binary.is_file():
-        raise RuntimeError(f"the homeserver binary is missing: {binary}")
+        # The engine's `requires.commands` checks programs on PATH; this one is a file in the
+        # service's own folder, so the service checks it, in the same plain words.
+        raise RuntimeError(
+            "the chat server's program (bin/tuwunel in the matrix service's folder) is missing. "
+            "Reinstall the matrix service, then start it again."
+        )
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(data_dir, 0o700)
     secrets = load_or_create_secrets(data_dir / "secrets.json")
@@ -251,9 +256,11 @@ async def wait_for_matrix(
     env: Mapping[str, str], *, within: float = 300.0, poll: float = 0.5
 ) -> bool:
     """Before local Grapevine starts on the Matrix backend: wait until the matrix service has
-    provisioned (its settings file exists) and the homeserver answers. The engine starts its
-    services in no particular order and has no "after", so Grapevine waits here rather than
-    crash until the homeserver is up. False when it did not come within ``within`` seconds."""
+    provisioned (its settings file exists) and the homeserver answers. The manifest's
+    ``"after": ["matrix"]`` orders the engine's first start; this is the safety net for what it
+    does not cover: a restart after a crash does not wait on ``after``, nor does a first run
+    whose provisioning outlasts the health check. False when it did not come within
+    ``within`` seconds."""
     from .config import matrix_settings_file
 
     path = Path(matrix_settings_file(env)) if matrix_settings_file(env) else None

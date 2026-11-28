@@ -43,7 +43,9 @@ AGENT_LOCALPART = "_grapevine_sophia"
 
 
 class RunError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, refused: str | None = None) -> None:
+        super().__init__(message)
+        self.refused = refused  # Grapevine's log line when the engine refused the Agent's turn
 
 
 def free_port() -> int:
@@ -133,8 +135,10 @@ def processes_under(path: Path) -> list[str]:
     return lines
 
 
-def lay_out_services(services: Path, tuwunel: Path) -> None:
-    """The two service folders a release would carry, with Grapevine run from this checkout."""
+def lay_out_services(services: Path, tuwunel: Path, compute: Path | None) -> None:
+    """The service folders a release would carry, with Grapevine run from this checkout, and
+    Sophia Compute (``choreograph``) from a release archive's ``services/choreograph`` when
+    given. Without Compute, Grapevine's Agent turn is answered by the stand-in."""
     python = sys.executable
     for service_id in ("matrix", "grapevine"):
         folder = services / service_id
@@ -142,24 +146,40 @@ def lay_out_services(services: Path, tuwunel: Path) -> None:
         shutil.copy(ROOT / "services" / service_id / "service.json", folder / "service.json")
     launcher = services / "matrix" / "bin" / "grapevine"
     launcher.write_text(f'#!/bin/sh\nexec "{python}" -m grapevine.cli "$@"\n')
-    standin = services / "grapevine" / "bin" / "grapevine"
-    standin.write_text(
-        f'#!/bin/sh\nexec "{python}" "{ROOT / "scripts" / "operation_standin.py"}"\n'
-    )
-    for path in (launcher, standin):
+    grapevine = services / "grapevine" / "bin" / "grapevine"
+    if compute is not None:
+        grapevine.write_text(f'#!/bin/sh\nexec "{python}" -m grapevine.cli "$@"\n')
+        (services / "choreograph").symlink_to(compute.resolve())
+    else:
+        grapevine.write_text(
+            f'#!/bin/sh\nexec "{python}" "{ROOT / "scripts" / "operation_standin.py"}"\n'
+        )
+    for path in (launcher, grapevine):
         path.chmod(0o700)
     (services / "matrix" / "bin" / "tuwunel").symlink_to(tuwunel.resolve())
 
 
 def run(
-    gardend: Path, tuwunel: Path, workdir: Path, say: Callable[[str], None] = print
+    gardend: Path,
+    tuwunel: Path,
+    workdir: Path,
+    say: Callable[[str], None] = print,
+    *,
+    compute: Path | None = None,
+    engine_token_override: bool = False,
 ) -> dict[str, Any]:
-    """The whole run; returns what it saw. Raises RunError on the first thing that fails."""
-    seen: dict[str, Any] = {"pids": {}}
+    """The whole run; returns what it saw. Raises RunError on the first thing that fails.
+
+    ``compute``: a release archive's ``services/choreograph``; the Agent's reply is then the
+    published workflow's, through the engine's operation route. Without it, the stand-in.
+    ``engine_token_override``: Grapevine uses a minted ``session-all`` token for the one graph
+    through ``GRAPEVINE_ENGINE_TOKEN`` (the documented test override) instead of its grant."""
+    seen: dict[str, Any] = {"pids": {}, "compute": compute is not None}
     home = workdir / "home"
     services = workdir / "services"
-    lay_out_services(services, tuwunel)
-    say(f"1. services folder {services}: matrix/ and grapevine/ (service.json, bin/)")
+    lay_out_services(services, tuwunel, compute)
+    ids = ("matrix", "grapevine", "choreograph") if compute else ("matrix", "grapevine")
+    say(f"1. services folder {services}: {', '.join(ids)}")
 
     port = free_port()
     engine_env = {
@@ -178,7 +198,7 @@ def run(
     )
     seen["pids"]["engine"] = engine.pid
     url = f"http://127.0.0.1:{port}"
-    started: dict[str, set[int]] = {"matrix": set(), "grapevine": set()}
+    started: dict[str, set[int]] = {sid: set() for sid in ids}
 
     def cli(*args: str, stdin: str | None = None) -> str:
         done = subprocess.run(
@@ -192,6 +212,16 @@ def run(
         if done.returncode != 0:
             raise RunError(f"gardend {' '.join(args)}: {done.stderr.strip()}")
         return done.stdout.strip()
+
+    def cli_raw(*args: str) -> tuple[int, str]:
+        done = subprocess.run(
+            [str(gardend), *args, "--profile", str(home)],
+            env=engine_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return done.returncode, (done.stdout + done.stderr).strip()
 
     key = ""
     try:
@@ -212,30 +242,62 @@ def run(
                 started[service_id].add(int(body["pid"]))
             return body
 
-        def logs_say(needle: str) -> str | None:
-            code, body = http("GET", f"{url}/api/services/grapevine/logs?tail=50", token=key)
+        def logs_say(needle: str, service_id: str = "grapevine") -> str | None:
+            code, body = http("GET", f"{url}/api/services/{service_id}/logs?tail=200", token=key)
             for line in (body or {}).get("lines", []) if code == 200 else []:
                 if needle in line.get("line", ""):
                     return line["line"]
             return None
 
-        before = {sid: status(sid) for sid in ("matrix", "grapevine")}
+        before = {sid: status(sid) for sid in ids}
         say(
             "3. configured, not started: "
             + ", ".join(f"{sid} {b.get('state')}" for sid, b in before.items())
         )
 
-        code, _ = http(
-            "POST", f"{url}/graphs", {"graph_id": "grapevine", "title": "Grapevine"}, token=key
-        )
-        if code >= 300:
-            raise RunError(f"create graph: {code}")
-        until(
-            "the graph",
-            lambda: (
-                http("POST", f"{url}/o/user:owner/g/grapevine/activate", {}, token=key)[0] == 200
-            ),
-        )
+        # The owner's set-up: the graph and Grapevine's Operation (a program workflow), run
+        # twice to show it converges.
+        for attempt in ("first", "again"):
+            done = subprocess.run(
+                [sys.executable, "-m", "grapevine.cli", "local-setup", "--profile", str(home)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if done.returncode != 0:
+                raise RunError(f"grapevine local-setup: {done.stderr.strip()[-800:]}")
+            report = json.loads(done.stdout)
+            seen[f"setup_{attempt}"] = report
+            say(
+                f"4. grapevine local-setup ({attempt}): graph created {report['graph_created']}, "
+                f"source written {report['source_written']}, workflow written "
+                f"{report['workflow_written']}, ingest +{report['ingest'].get('rdfInsert')} "
+                f"-{report['ingest'].get('rdfDelete')}, digest {report['digest'][:12]}"
+            )
+        if engine_token_override:
+            minted = json.loads(
+                cli(
+                    "token",
+                    "create",
+                    "--label",
+                    "grapevine-test",
+                    "--grant",
+                    "session-all",
+                    "--graph",
+                    "grapevine",
+                    "--json",
+                )
+            )
+            cli(
+                "service",
+                "env",
+                "set",
+                "GRAPEVINE_ENGINE_TOKEN",
+                "--service",
+                "grapevine",
+                stdin=minted["token"] + "\n",
+            )
+            say("   TEST OVERRIDE: Grapevine uses a minted session-all token for the graph")
         client_port = free_port()
         cli(
             "service",
@@ -246,31 +308,58 @@ def run(
             "matrix",
             stdin=f"{client_port}\n",
         )
-        say(f"4. graph grapevine; the chat client port set to {client_port} (a free one)")
+        say(f"   the chat client port set to {client_port} (a free one)")
 
-        # Without the owner's consent Grapevine says what to run and does not start.
-        cli("service", "enable", "grapevine")
-        said = until(
-            "Grapevine to refuse without consent", lambda: logs_say("--grant grapevine"), within=30
+        # Start order: grapevine starts after matrix ("after" in its manifest); started by hand
+        # before matrix is healthy, the engine refuses it and says why.
+        early = cli_raw(
+            "service", "enable", "grapevine", "--grant", "grapevine", "--graph", "grapevine"
         )
-        refused = until(
-            "Grapevine stopped",
-            lambda: (lambda s: s if s.get("state") == "stopped" else None)(status("grapevine")),
-            within=30,
-        )
-        seen["without_consent"] = {"state": refused.get("state"), "said": said}
-        say(f"5. enabled without consent: grapevine {refused.get('state')}; it said: {said}")
+        refusal = next((line for line in early[1].splitlines() if "starts after" in line), None)
+        seen["before_matrix"] = refusal
+        say(f"5. enabled grapevine before matrix: the engine said: {refusal}")
+        cli("service", "disable", "grapevine")
 
         cli("service", "enable", "matrix")
+        until(
+            "the chat server healthy",
+            lambda: (status("matrix").get("health") or {}).get("ok"),
+            within=120,
+        )
+        if compute is not None:
+            cli("service", "enable", "choreograph")
+            health = until(
+                "Sophia Compute healthy",
+                lambda: (status("choreograph").get("health") or {}).get("ok"),
+                within=120,
+            )
+            say(f"   enabled choreograph (Sophia Compute): healthy {health}")
+
+        if not engine_token_override:
+            # Without the owner's consent Grapevine says what to run and does not start.
+            cli("service", "enable", "grapevine")
+            said = until(
+                "Grapevine to refuse without consent",
+                lambda: logs_say("--grant grapevine"),
+                within=30,
+            )
+            refused = until(
+                "Grapevine stopped",
+                lambda: (lambda s: s if s.get("state") == "stopped" else None)(status("grapevine")),
+                within=30,
+            )
+            seen["without_consent"] = {"state": refused.get("state"), "said": said}
+            say(f"6. enabled without consent: grapevine {refused.get('state')}; it said: {said}")
+
         cli("service", "enable", "grapevine", "--grant", "grapevine", "--graph", "grapevine")
         grant = json.loads((home / "services" / "grapevine.grant.json").read_text())
         seen["grant"] = grant
-        say(f"6. enabled matrix, and grapevine with consent: grapevine.grant.json {grant}")
+        say(f"   then with consent: grapevine.grant.json {grant}")
         matrix_dir = home / "services" / "matrix"
         until("provisioning", lambda: (matrix_dir / "provisioned.json").exists(), within=120)
         running = until(
             "both services running",
-            lambda: all(status(s).get("state") == "running" for s in ("matrix", "grapevine")),
+            lambda: all(status(s).get("state") == "running" for s in ids),
             within=120,
         )
         assert running
@@ -356,7 +445,11 @@ def run(
                     return None
                 return next((e for e in thread["chunk"] if e["sender"] == agent), None)
 
-            return asked, until(f"the Agent's reply to {asked}", reply, within=60)
+            try:
+                return asked, until(f"the Agent's reply to {asked}", reply, within=90)
+            except RunError as error:
+                refused = logs_say("was refused")
+                raise RunError(f"{error}; Grapevine said: {refused}", refused=refused) from None
 
         asked, answer = ask("Sophia, is the fence holding?", "ask-1")
         seen["asked"], seen["reply"] = asked, answer
@@ -385,21 +478,28 @@ def run(
         seen["testimony_rows"] = len(rows)
         say(f"10. through the door (the owner's key): {len(rows)} source event(s) in {lane}")
 
-        log_tail = http("GET", f"{url}/api/services/grapevine/logs?tail=200", token=key)[1]
-        standin_lines = [
-            line.get("line", line) if isinstance(line, dict) else line
-            for line in (log_tail.get("lines") or log_tail.get("logs") or [])
-            if "operation route answered" in json.dumps(line)
-        ]
-        seen["engine_operation_answer"] = standin_lines[-1] if standin_lines else None
-        say(
-            "11. the engine's operation route said (stand-in answered): "
-            f"{seen['engine_operation_answer']}"
-        )
+        seen["engine_operation_answer"] = logs_say("operation route answered")
+        seen["compute_waits"] = logs_say("Sophia Compute is not ready")
+        if compute is not None:
+            seen["compute_runs"] = logs_say("grapevine.respond", "choreograph")
+            say(
+                "11. the reply is the published workflow's, through the engine's operation route "
+                f"(no stand-in in this run: {seen['engine_operation_answer'] is None})"
+            )
+        else:
+            say(
+                "11. NO COMPUTE: the engine's operation route said (stand-in answered): "
+                f"{seen['engine_operation_answer']}"
+            )
 
-        for victim in ("matrix", "grapevine"):
+        for victim in ids:
             old = status(victim)
             os.kill(int(old["pid"]), signal.SIGKILL)
+            early = None
+            if victim == "choreograph":
+                # Ask at once, while Compute is down: Grapevine's turn waits for it (503, then
+                # 502 while it starts) and is answered once it is back.
+                early = ask("Sophia, are you there while Compute restarts?", "ask-during")
             fresh = until(
                 f"{victim} restarted",
                 lambda v=victim, o=old: (
@@ -419,6 +519,14 @@ def run(
                     within=90,
                 )
                 seen["pids"]["tuwunel"] = descendants(int(fresh["pid"]))
+            if early is not None:
+                waited = logs_say("Sophia Compute is not ready")
+                seen["during_compute_restart"] = {
+                    "asked": early[0],
+                    "reply": early[1]["content"]["body"],
+                    "grapevine_said": waited,
+                }
+                say(f"   asked while Compute was down ({early[0]}): answered. Grapevine: {waited}")
             until(
                 "Grapevine ready again",
                 lambda: (lambda r: r[0] == 200 and (r[1] or {}).get("ready"))(
@@ -479,11 +587,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--gardend", type=Path, required=True)
     parser.add_argument("--tuwunel", type=Path, required=True)
+    parser.add_argument(
+        "--compute",
+        type=Path,
+        help="a release archive's services/choreograph (Sophia Compute); without it a stand-in "
+        "answers the Agent's turn",
+    )
+    parser.add_argument(
+        "--engine-token-override",
+        action="store_true",
+        help="test only: Grapevine uses a minted session-all token instead of its grant",
+    )
     parser.add_argument("--keep", action="store_true", help="keep the throwaway home")
     args = parser.parse_args()
     workdir = Path(tempfile.mkdtemp(prefix="gv-chat-", dir="/tmp"))
     try:
-        seen = run(args.gardend, args.tuwunel, workdir)
+        seen = run(
+            args.gardend,
+            args.tuwunel,
+            workdir,
+            compute=args.compute,
+            engine_token_override=args.engine_token_override,
+        )
     except Exception as error:
         print(f"FAILED: {error!r}; the run's folder is kept: {workdir}")
         return 1

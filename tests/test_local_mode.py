@@ -160,3 +160,72 @@ def test_without_consent_grapevine_says_what_to_run_and_does_not_start(tmp_path,
         capsys.readouterr().err
     )
     assert local_consent_given(engine_env(tmp_path)) is True
+
+
+async def test_an_operation_waits_while_compute_is_not_ready():
+    answers = [503, 502, 200]
+    seen = []
+
+    async def invoke(request):
+        status = answers[len(seen)]
+        seen.append(status)
+        if status != 200:
+            return web.json_response({"error": {"code": "not_yet"}}, status=status)
+        return web.json_response({"response": {"ok": True}})
+
+    app = web.Application()
+    app.router.add_post("/o/user:owner/g/grapevine/operations/{op}/invoke", invoke)
+    async with TestServer(app, host="127.0.0.1") as server:
+        client = GardenClient(
+            str(server.make_url("")),
+            service_token="t",
+            on_behalf_of=None,
+            owner_principal="user:owner",
+            graph_id="grapevine",
+        )
+        try:
+            assert await client.invoke_operation("grapevine.respond", {}) == {
+                "response": {"ok": True}
+            }
+        finally:
+            await client.close()
+    assert seen == [503, 502, 200]
+
+
+async def test_an_operation_refused_otherwise_fails_at_once_with_its_code():
+    async def invoke(request):
+        return web.json_response({"error": {"code": "workflow_role_insufficient"}}, status=403)
+
+    app = web.Application()
+    app.router.add_post("/o/user:owner/g/grapevine/operations/{op}/invoke", invoke)
+    async with TestServer(app, host="127.0.0.1") as server:
+        client = GardenClient(
+            str(server.make_url("")),
+            service_token="t",
+            on_behalf_of=None,
+            owner_principal="user:owner",
+            graph_id="grapevine",
+            compute_wait_seconds=0.5,
+        )
+        try:
+            with pytest.raises(GardenError) as raised:
+                await client.invoke_operation("grapevine.respond", {})
+        finally:
+            await client.close()
+    assert raised.value.status == 403 and raised.value.code == "workflow_role_insufficient"
+
+
+def test_the_program_workflow_is_what_the_binding_pins():
+    from grapevine.local_setup import (
+        WORKFLOW_SOURCE,
+        digest,
+        ingest_records,
+    )
+
+    operation, binding = ingest_records("grapevine", digest())
+    assert operation["operationId"] == binding["operationId"] == "grapevine.respond"
+    assert binding["definitionDigest"] == digest(WORKFLOW_SOURCE)
+    assert binding["controller"] == "program" and binding["modelUse"] == "none"
+    assert binding["bindsOperation"].endswith(":projection:api:operation:grapevine.respond")
+    assert 'controller: "program", modelUse: "none"' in WORKFLOW_SOURCE
+    assert "not a model" in WORKFLOW_SOURCE

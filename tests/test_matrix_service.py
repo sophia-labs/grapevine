@@ -128,6 +128,8 @@ def test_the_service_manifests_are_what_the_engine_reads():
     assert {e["name"] for e in matrix["env"]} == {"TUWUNEL_BIN", "MATRIX_CLIENT_PORT"}
     assert grapevine["serviceId"] == "grapevine" and grapevine["autostart"] is False
     assert grapevine["requestsGrant"] == "grapevine" and "requestsGrant" not in matrix
+    assert grapevine["after"] == ["matrix"] and "after" not in matrix
+    assert grapevine["requires"] == matrix["requires"] == {"commands": ["python3"]}
     assert {e["name"]: e["value"] for e in grapevine["env"]} == {
         "GRAPEVINE_MODE": "local",
         "GRAPEVINE_BACKEND": "matrix",

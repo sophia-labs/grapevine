@@ -22,6 +22,11 @@ def parser() -> argparse.ArgumentParser:
     subcommands.add_parser(
         "matrix-serve", help="run the local Matrix homeserver as the engine's matrix service"
     )
+    subcommands.add_parser(
+        "local-setup",
+        help="the owner's set-up of a local Grapevine graph (graph, the respond Operation)",
+        add_help=False,
+    )
     projection = subcommands.add_parser("project", help="project a local ledger to JSON")
     projection.add_argument("--ledger", type=Path, required=True)
     projection.add_argument("--agent-bindings", type=Path)
@@ -31,6 +36,12 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    import sys
+
+    if sys.argv[1:2] == ["local-setup"]:
+        from .local_setup import main as local_setup_main
+
+        raise SystemExit(local_setup_main(sys.argv[2:]))
     args = parser().parse_args()
     logging.basicConfig(
         level=logging.INFO,

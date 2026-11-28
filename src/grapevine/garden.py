@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Mapping
@@ -21,7 +22,16 @@ ROLE_RANK = {"viewer": 0, "editor": 1, "owner": 2}
 
 
 class GardenError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+# The engine's answer while Sophia Compute is not up: 503 (not running) or 502 (running, not yet
+# answering). Grapevine waits for it, within a bound, instead of failing the turn.
+COMPUTE_NOT_READY = {502, 503}
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,6 +54,7 @@ class GardenClient:
         owner_principal: str,
         graph_id: str,
         activation_timeout_seconds: float = 300,
+        compute_wait_seconds: float = 120,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
         if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
@@ -60,6 +71,7 @@ class GardenClient:
         self.graph_id = graph_id
         self.route_prefix = f"/o/{quote(owner_principal, safe=':')}/g/{quote(graph_id, safe='')}"
         self.activation_timeout_seconds = activation_timeout_seconds
+        self.compute_wait_seconds = compute_wait_seconds
         self._headers = {
             "authorization": f"Bearer {service_token}",
             "accept": "application/json",
@@ -182,10 +194,26 @@ class GardenClient:
         )
 
     async def invoke_operation(self, operation_id: str, body: Mapping[str, Any]) -> Any:
-        return await self._post(
-            f"{self.route_prefix}/operations/{quote(operation_id, safe='.')}/invoke",
-            body,
-        )
+        """Run a graph Operation through the engine's door. While Sophia Compute is not ready
+        (502 or 503) wait and try again, up to ``compute_wait_seconds``, saying so."""
+        path = f"{self.route_prefix}/operations/{quote(operation_id, safe='.')}/invoke"
+        deadline = time.monotonic() + self.compute_wait_seconds
+        delay = 1.0
+        while True:
+            try:
+                return await self._post(path, body)
+            except GardenError as error:
+                if error.status not in COMPUTE_NOT_READY or time.monotonic() + delay > deadline:
+                    raise
+                log.warning(
+                    "operation %s: Sophia Compute is not ready (HTTP %s %s); trying again in %.0fs",
+                    operation_id,
+                    error.status,
+                    error.code or "",
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 10.0)
 
     async def _survey(self, graph_iri: str) -> frozenset[str]:
         response = await self._post(
@@ -246,7 +274,11 @@ class GardenClient:
                 if response.status == 202 and allow_202:
                     return payload
                 if response.status >= 400:
-                    raise GardenError(f"POST {path} returned HTTP {response.status}")
+                    raise GardenError(
+                        f"POST {path} returned HTTP {response.status}",
+                        status=response.status,
+                        code=_error_code(payload),
+                    )
                 return payload
 
     async def _get(self, path: str) -> Any:
@@ -267,6 +299,12 @@ class GardenClient:
                 raise GardenError("Garden graph activation failed")
             await asyncio.sleep(0.25)
         raise GardenError("Garden graph activation timed out")
+
+
+def _error_code(payload: Any) -> str | None:
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else None
 
 
 async def _json_response(response: aiohttp.ClientResponse) -> Any:

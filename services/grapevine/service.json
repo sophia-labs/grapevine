@@ -2,6 +2,14 @@
   "serviceId": "grapevine",
   "displayName": "Grapevine",
   "command": "bin/grapevine",
+  "after": [
+    "matrix"
+  ],
+  "requires": {
+    "commands": [
+      "python3"
+    ]
+  },
   "args": [
     "serve"
   ],

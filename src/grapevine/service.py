@@ -17,7 +17,7 @@ from .canonical import canonical_json, sha256_bytes
 from .config import Config
 from .conversation import ConversationBackend
 from .events import SourceEvent
-from .garden import GardenClient
+from .garden import GardenClient, GardenError
 from .ledger import EventLedger
 from .projector import project
 from .zulip_backend import ZulipBackend
@@ -183,7 +183,18 @@ class GrapevineService:
                     raise RuntimeError(
                         "agent turn has ambiguous prior delivery; refusing blind replay"
                     )
-                result = await self.garden.invoke_operation(binding.operation_id, request)
+                try:
+                    result = await self.garden.invoke_operation(binding.operation_id, request)
+                except GardenError as error:
+                    # No reply was planned or sent; the turn stays offered (not replayed blind).
+                    # One refused turn must not stop the conversation, so say it and go on.
+                    log.error(
+                        "the Agent's turn for %s was refused: %s (%s)",
+                        event.event_id,
+                        error,
+                        error.code or "no code",
+                    )
+                    continue
                 plan = AgentReplyPlan.from_operation_result(
                     result,
                     event=event,
