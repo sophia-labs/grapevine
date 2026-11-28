@@ -30,6 +30,7 @@ from grapevine.matrix_service import read_env_file, server_name_for
 from grapevine.service import GrapevineService
 
 BINARY = os.environ.get("GRAPEVINE_TEST_TUWUNEL", "")
+SECRET = "s" * 32  # what the engine gives a service at start, to mark its own requests
 
 
 def mode(path: Path) -> int:
@@ -166,6 +167,7 @@ async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_ans
         "MATRIX_CLIENT_PORT": str(client_port),
         "GARDEN_SERVICE_HOST": "127.0.0.1",
         "TUWUNEL_BIN": BINARY,
+        "MNEMOSYNE_INTERNAL_SERVICE_SECRET": SECRET,
     }
     log = open(tmp_path / "matrix-serve.log", "wb")  # noqa: SIM115, ASYNC230 (test set-up)
     process = subprocess.Popen(  # noqa: ASYNC220 (the service under test)
@@ -187,6 +189,34 @@ async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_ans
             assert mode(matrix_dir / name) == 0o600, name
         assert mode(matrix_dir) == 0o700
         owner = json.loads((matrix_dir / "owner.json").read_text())  # noqa: ASYNC240
+
+        # The front on the engine's PORT: the status for the engine (its secret), the rest
+        # passed to the homeserver.
+        async with aiohttp.ClientSession() as session:
+            front = f"http://127.0.0.1:{port}"
+            async with session.get(f"{front}/status") as response:
+                assert response.status == 403, "not without the engine's secret"
+            async with session.get(
+                f"{front}/status", headers={"X-Internal-Service": SECRET}
+            ) as response:
+                assert response.status == 200
+                status = await response.json()
+            async with session.get(f"{front}/_matrix/client/versions") as response:
+                assert response.status == 200 and "versions" in await response.json()
+        assert status["provisioned"] is True and status["ownerUserId"] == owner["user_id"]
+        assert status["roomId"].startswith("!") and status["spaceId"].startswith("!")
+        assert status["client"] == {
+            "address": "127.0.0.1",
+            "port": client_port,
+            "url": f"http://127.0.0.1:{client_port}",
+            "stable": True,
+        }
+        assert status["federationOff"] is True and status["homeserver"]["up"] is True
+        assert status["homeserver"]["name"] == "tuwunel" and status["homeserver"]["version"]
+        text = json.dumps(status)
+        secrets = json.loads((matrix_dir / "secrets.json").read_text())  # noqa: ASYNC240
+        for secret in [owner["password"], *secrets.values()]:
+            assert str(secret) not in text, "nothing secret in the status"
 
         config = Config.from_env(
             {
@@ -328,7 +358,9 @@ def test_grapevine_is_pointed_at_the_stable_client_port(tmp_path):
     fake.write_text("")
     client = free_port()
     env = {"DATA_DIR": str(tmp_path / "m"), "PORT": "47001", "TUWUNEL_BIN": str(fake)}
-    assert grapevine_homeserver_url(prepare(env)) == "http://127.0.0.1:47001"
+    alone = prepare(env)
+    assert alone.homeserver_port not in (0, 47001), "the homeserver has its own private port"
+    assert grapevine_homeserver_url(alone) == f"http://127.0.0.1:{alone.homeserver_port}"
     env["MATRIX_CLIENT_PORT"] = str(client)
     assert grapevine_homeserver_url(prepare(env)) == f"http://127.0.0.1:{client}"
 
@@ -403,3 +435,33 @@ def test_a_local_service_keeps_its_folder_and_files_owner_only(tmp_path):
         assert mode(data_dir / "new") == 0o600
     finally:
         os.umask(previous)
+
+
+def test_the_status_says_what_a_first_run_needs_and_nothing_secret(tmp_path):
+    from grapevine.matrix_service import prepare, status_payload
+
+    fake = tmp_path / "tuwunel"
+    fake.write_text("")
+    data_dir = tmp_path / "m"
+    prepared = prepare({"DATA_DIR": str(data_dir), "PORT": "47001", "TUWUNEL_BIN": str(fake)})
+    before = status_payload(prepared, version="tuwunel 2.1.0", up=False)
+    assert before["provisioned"] is False and before["ownerUserId"] is None
+    assert before["roomId"] is None and before["spaceId"] is None
+    assert before["serverName"] == "sophia.localhost" and before["federationOff"] is True
+    assert before["client"]["stable"] is False
+    assert before["homeserver"] == {"name": "tuwunel", "version": "2.1.0", "up": False}
+    # A home provisioned before the marker carried the owner: the user id from owner.json.
+    write_owner_only(
+        data_dir / "owner.json",
+        json.dumps({"user_id": "@owner:sophia.localhost", "password": "p" * 24}),
+    )
+    write_owner_only(
+        data_dir / "provisioned.json",
+        json.dumps({"space_id": "!s", "room_id": "!r", "server": "sophia.localhost"}),
+    )
+    after = status_payload(prepared, version="tuwunel 2.1.0", up=True)
+    assert after["provisioned"] is True and after["ownerUserId"] == "@owner:sophia.localhost"
+    assert (after["spaceId"], after["roomId"]) == ("!s", "!r")
+    text = json.dumps(after)
+    held = json.loads((data_dir / "secrets.json").read_text())
+    assert "p" * 24 not in text and not any(str(v) in text for v in held.values())

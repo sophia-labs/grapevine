@@ -14,6 +14,7 @@ the engine stops.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import tempfile
@@ -74,6 +75,16 @@ def check_common(seen, victims):
     assert "grapevine starts after matrix, which is not healthy yet" in (
         seen["before_matrix"] or ""
     )
+    # The matrix service's status route, through the engine.
+    assert seen["status_not_running"][0] == 503
+    at_start, done = seen["status_at_start"], seen["status_provisioned"]
+    assert at_start["serverName"] == done["serverName"] == "sophia.localhost"
+    assert done["provisioned"] is True and done["ownerUserId"] == "@owner:sophia.localhost"
+    assert done["federationOff"] is True and done["client"]["stable"] is True
+    assert done["homeserver"]["name"] == "tuwunel" and done["homeserver"]["up"] is True
+    for later in (seen["status_restarted"], seen.get("status_after_crash", done)):
+        assert later == done, "a restart changes nothing the status says"
+    assert "password" not in json.dumps([at_start, done]).lower()
     assert seen["engine_exit"] == 0
     assert seen["left_running"] == [] and seen["left_by_path"] == []
 

@@ -359,11 +359,54 @@ def run(
         say(f"5. enabled grapevine before matrix: the engine said: {refusal}")
         cli("service", "disable", "grapevine")
 
+        def matrix_status() -> tuple[int, Any]:
+            return http("GET", f"{url}/services/matrix/status", token=key)
+
+        # The matrix service's status route, through the engine: not there before the service
+        # runs, then answering while the homeserver starts and the first run provisions.
+        seen["status_not_running"] = matrix_status()
         cli("service", "enable", "matrix")
+        first = until(
+            "the matrix status route",
+            lambda: (lambda r: r[1] if r[0] == 200 else None)(matrix_status()),
+            within=60,
+            every=0.02,
+        )
+        seen["status_at_start"] = first
+        say(
+            f"   GET /services/matrix/status before the service ran: "
+            f"{seen['status_not_running'][0]}; at its start: {json.dumps(first)}"
+        )
         until(
             "the chat server healthy",
             lambda: (status("matrix").get("health") or {}).get("ok"),
             within=120,
+        )
+        provisioned = until(
+            "the status to say provisioned",
+            lambda: (lambda r: r[1] if r[0] == 200 and r[1].get("provisioned") else None)(
+                matrix_status()
+            ),
+            within=120,
+        )
+        seen["status_provisioned"] = provisioned
+        say(f"   status once provisioned: {json.dumps(provisioned)}")
+        cli("service", "disable", "matrix")
+        stopped = status("matrix").get("state")
+        cli("service", "enable", "matrix")
+        until(
+            "the chat server healthy again",
+            lambda: (status("matrix").get("health") or {}).get("ok"),
+            within=120,
+        )
+        seen["status_restarted"] = until(
+            "the status after a restart",
+            lambda: (lambda r: r[1] if r[0] == 200 else None)(matrix_status()),
+            within=60,
+        )
+        say(
+            f"   disabled matrix ({stopped}) and enabled it again; status: "
+            f"{json.dumps(seen['status_restarted'])}"
         )
 
         def enable_compute() -> None:
@@ -399,7 +442,6 @@ def run(
         seen["grant"] = grant
         say(f"   then with consent: grapevine.grant.json {grant}")
         matrix_dir = home / "services" / "matrix"
-        until("provisioning", lambda: (matrix_dir / "provisioned.json").exists(), within=120)
         running = until(
             "both services running",
             lambda: all(
@@ -428,8 +470,16 @@ def run(
             f"grapevine ready={grapevine_health.get('ready')}"
         )
 
-        owner = json.loads((matrix_dir / "owner.json").read_text())
-        client = f"http://127.0.0.1:{client_port}"
+        # Who the owner is and where a Matrix app connects: from the status route. Only the
+        # first-run password is read from owner.json, as the owner's own client would be told.
+        chat = matrix_status()[1]
+        owner = {
+            "user_id": chat["ownerUserId"],
+            "password": json.loads((matrix_dir / "owner.json").read_text())["password"],
+        }
+        client = chat["client"]["url"]
+        if client != f"http://127.0.0.1:{client_port}":
+            raise RunError(f"the status names {client}, not the client port {client_port}")
         code, login = http(
             "POST",
             f"{client}/_matrix/client/v3/login",
@@ -459,6 +509,8 @@ def run(
                     room = children[0] if children else None
         if not (space and room):
             raise RunError(f"no space with a room among {rooms}")
+        if (space, room) != (chat["spaceId"], chat["roomId"]):
+            raise RunError(f"the status names {chat['spaceId']}, {chat['roomId']}; found {space}")
         members = http(
             "GET",
             f"{client}/_matrix/client/v3/rooms/{quote(room, safe='')}/joined_members",
@@ -600,6 +652,12 @@ def run(
                     within=90,
                 )
                 seen["pids"]["tuwunel"] = descendants(int(fresh["pid"]))
+                seen["status_after_crash"] = until(
+                    "the status after the crash",
+                    lambda: (lambda r: r[1] if r[0] == 200 else None)(matrix_status()),
+                    within=60,
+                )
+                say(f"   status after the crash: {json.dumps(seen['status_after_crash'])}")
             if early is not None:
                 waited = logs_say("Sophia Compute is not ready")
                 seen["during_compute_restart"] = {
