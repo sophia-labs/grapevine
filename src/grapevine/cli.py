@@ -19,6 +19,9 @@ def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(prog="grapevine")
     subcommands = command.add_subparsers(dest="command", required=True)
     subcommands.add_parser("serve", help="run the long-lived headless Zulip edge")
+    subcommands.add_parser(
+        "matrix-serve", help="run the local Matrix homeserver as the engine's matrix service"
+    )
     projection = subcommands.add_parser("project", help="project a local ledger to JSON")
     projection.add_argument("--ledger", type=Path, required=True)
     projection.add_argument("--agent-bindings", type=Path)
@@ -35,6 +38,12 @@ def main() -> None:
     )
     if args.command == "serve":
         asyncio.run(run_service(Config.from_env()))
+    elif args.command == "matrix-serve":
+        import os
+
+        from .matrix_service import serve
+
+        raise SystemExit(asyncio.run(serve(dict(os.environ))))
     elif args.command == "project":
         bindings: tuple[AgentBinding, ...] = ()
         if args.agent_bindings:

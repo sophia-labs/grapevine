@@ -135,6 +135,7 @@ class MatrixBackend:
             self.client.user_id(agent.localpart): agent for agent in self.settings.agents
         }
         self._committed: asyncio.Queue[list[SourceEvent]] = asyncio.Queue()
+        self.socket_path = self.settings.appservice_socket
 
     # ---- the push side: the homeserver's transactions
     def install(self, app: web.Application) -> None:

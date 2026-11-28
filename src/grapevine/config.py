@@ -194,6 +194,15 @@ class Config:
             raise ValueError("GRAPEVINE_BACKEND must be zulip or matrix")
         matrix = None
         if backend == "matrix":
+            # The matrix service writes Grapevine's settings into its own folder of the home;
+            # what the environment says wins.
+            settings_file = values.get("GRAPEVINE_MATRIX_SETTINGS_FILE") or (
+                str(Path(data_dir).parent / "matrix" / "grapevine.env") if data_dir else ""
+            )
+            if settings_file and Path(settings_file).is_file():
+                from .matrix_service import read_env_file
+
+                values = {**read_env_file(Path(settings_file)), **values}
             matrix = MatrixSettings.from_env(values)
             for name in ("ZULIP_SITE", "ZULIP_EMAIL", "ZULIP_API_KEY"):
                 if values.get(name):

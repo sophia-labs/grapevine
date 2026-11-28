@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -222,6 +224,13 @@ class GrapevineService:
         await self._health_runner.setup()
         site = web.TCPSite(self._health_runner, self.config.health_host, self.config.health_port)
         await site.start()
+        socket_path = getattr(self.backend, "socket_path", None)
+        if socket_path:
+            # A homeserver that reaches Grapevine over a Unix socket in the home (owner-only).
+            path = Path(socket_path)
+            path.unlink(missing_ok=True)  # noqa: ASYNC240 (once, at start)
+            await web.UnixSite(self._health_runner, str(path)).start()
+            os.chmod(path, 0o600)
 
     async def _stop_health(self) -> None:
         if self._health_runner is not None:

@@ -1,0 +1,263 @@
+"""First-run provisioning and the ``matrix`` service: unit tests, and the service process
+against a real Tuwunel when ``GRAPEVINE_TEST_TUWUNEL`` names one."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import aiohttp
+import pytest
+
+from grapevine.config import Config
+from grapevine.ledger import EventLedger
+from grapevine.matrix_provision import (
+    MatrixSecrets,
+    env_file_text,
+    load_or_create_secrets,
+    render_homeserver_config,
+    write_owner_only,
+)
+from grapevine.matrix_service import read_env_file, server_name_for
+from grapevine.service import GrapevineService
+
+BINARY = os.environ.get("GRAPEVINE_TEST_TUWUNEL", "")
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_secrets_are_owner_only_and_made_once(tmp_path):
+    path = tmp_path / "matrix" / "secrets.json"
+    first = load_or_create_secrets(path)
+    assert mode(path) == 0o600 and mode(path.parent) == 0o700
+    assert load_or_create_secrets(path) == first
+    assert (
+        len({first.as_token, first.hs_token, first.registration_token, first.owner_password}) == 4
+    )
+
+
+def test_the_homeserver_config_keeps_everything_on_the_machine(tmp_path):
+    secrets = MatrixSecrets.generate()
+    text = render_homeserver_config(
+        server_name="sophia.localhost",
+        database_path=tmp_path / "db",
+        port=47100,
+        client_port=8008,
+        appservice_url=f"unix://{tmp_path}/appservice.sock",
+        secrets=secrets,
+    )
+    config = tomllib.loads(text)["global"]
+    assert config["server_name"] == "sophia.localhost"
+    assert config["http"]["listen"] == {"address": ["127.0.0.1"], "port": [47100, 8008]}
+    assert config["federation"]["enable"] is False
+    assert config["federation"]["keys"]["trusted_servers"] == []
+    assert config["media"]["url_preview"]["domain_contains_allowlist"] == []
+    assert config["telemetry"]["sentry"]["enable"] is False
+    assert config["registration"] == {
+        "enable": True,
+        "token": secrets.registration_token,
+        "displayname_suffix": "",
+    }
+    service = config["appservice"]["grapevine"]
+    assert service["url"].startswith("unix://") and service["sender_localpart"] == "_grapevine"
+    assert service["as_token"] == secrets.as_token and service["hs_token"] == secrets.hs_token
+    assert service["users"] == [{"exclusive": True, "regex": "^@_grapevine_.*:sophia[.]localhost$"}]
+
+
+def test_the_server_name_is_fixed_at_the_first_start(tmp_path):
+    assert server_name_for(tmp_path, None) == "sophia.localhost"
+    assert server_name_for(tmp_path, "sophia.localhost") == "sophia.localhost"
+    with pytest.raises(RuntimeError, match="cannot change"):
+        server_name_for(tmp_path, "chat.example.org")
+
+
+def test_env_files_round_trip_and_refuse_newlines(tmp_path):
+    path = tmp_path / "grapevine.env"
+    write_owner_only(path, env_file_text({"A": "1", "B": '[{"x":"y=z"}]'}))
+    assert read_env_file(path) == {"A": "1", "B": '[{"x":"y=z"}]'}
+    with pytest.raises(ValueError, match="one line"):
+        env_file_text({"A": "two\nlines"})
+
+
+def test_grapevine_reads_the_matrix_service_settings_from_the_home(tmp_path):
+    home = tmp_path / "services"
+    write_owner_only(
+        home / "matrix" / "grapevine.env",
+        env_file_text(
+            {
+                "MATRIX_HOMESERVER_URL": "http://127.0.0.1:47100",
+                "MATRIX_SERVER_NAME": "sophia.localhost",
+                "MATRIX_AS_TOKEN": "a" * 40,
+                "MATRIX_HS_TOKEN": "h" * 40,
+                "GRAPEVINE_MATRIX_ROOMS_JSON": '[{"id":"general","roomId":"!abc"}]',
+                "GRAPEVINE_MATRIX_APPSERVICE_SOCKET": str(home / "matrix" / "appservice.sock"),
+            }
+        ),
+    )
+    config = Config.from_env(
+        {
+            "GRAPEVINE_MODE": "local",
+            "GRAPEVINE_BACKEND": "matrix",
+            "DATA_DIR": str(home / "grapevine"),
+            "GRAPEVINE_PUBLISH_ENABLED": "false",
+        }
+    )
+    assert config.matrix is not None
+    assert config.matrix.homeserver == "http://127.0.0.1:47100"
+    assert config.matrix.appservice_socket.endswith("appservice.sock")
+    assert config.message_targets[0].channel == "!abc"
+
+
+def test_the_service_manifests_are_what_the_engine_reads():
+    root = Path(__file__).resolve().parents[1] / "services"
+    matrix = json.loads((root / "matrix" / "service.json").read_text())
+    grapevine = json.loads((root / "grapevine" / "service.json").read_text())
+    assert matrix["serviceId"] == "matrix" and matrix["args"] == ["matrix-serve"]
+    assert matrix["autostart"] is False and matrix["memberAccess"] == "none"
+    assert matrix["healthPath"] == "/_matrix/client/versions"
+    assert {e["name"] for e in matrix["env"]} == {"TUWUNEL_BIN", "MATRIX_CLIENT_PORT"}
+    assert grapevine["serviceId"] == "grapevine" and grapevine["autostart"] is False
+    assert {e["name"]: e["value"] for e in grapevine["env"]} == {
+        "GRAPEVINE_MODE": "local",
+        "GRAPEVINE_BACKEND": "matrix",
+    }
+    for manifest in (matrix, grapevine):
+        text = json.dumps(manifest)
+        assert "TOKEN" not in text and "PASSWORD" not in text, "no secret in a manifest"
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.mark.skipif(
+    not (BINARY and Path(BINARY).is_file()),
+    reason="set GRAPEVINE_TEST_TUWUNEL to run the matrix service against a real homeserver",
+)
+async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_answers(tmp_path):
+    services = tmp_path / "services"
+    matrix_dir, grapevine_dir = services / "matrix", services / "grapevine"
+    port, client_port = free_port(), free_port()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "DATA_DIR": str(matrix_dir),
+        "PORT": str(port),
+        "MATRIX_CLIENT_PORT": str(client_port),
+        "GARDEN_SERVICE_HOST": "127.0.0.1",
+        "TUWUNEL_BIN": BINARY,
+    }
+    log = open(tmp_path / "matrix-serve.log", "wb")  # noqa: SIM115, ASYNC230 (test set-up)
+    process = subprocess.Popen(  # noqa: ASYNC220 (the service under test)
+        [sys.executable, "-m", "grapevine.cli", "matrix-serve"],
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(600):
+            if (matrix_dir / "provisioned.json").exists():  # noqa: ASYNC240
+                break
+            assert process.poll() is None, (tmp_path / "matrix-serve.log").read_text()[-3000:]
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError("not provisioned within a minute")
+        for name in ("secrets.json", "tuwunel.toml", "grapevine.env", "owner.json", "server_name"):
+            assert mode(matrix_dir / name) == 0o600, name
+        assert mode(matrix_dir) == 0o700
+        owner = json.loads((matrix_dir / "owner.json").read_text())  # noqa: ASYNC240
+
+        config = Config.from_env(
+            {
+                "GRAPEVINE_MODE": "local",
+                "GRAPEVINE_BACKEND": "matrix",
+                "DATA_DIR": str(grapevine_dir),
+                "PORT": str(free_port()),
+                "GRAPEVINE_PUBLISH_ENABLED": "false",
+            }
+        )
+        from test_matrix_real import StandInGarden
+
+        service = GrapevineService(config)
+        garden = StandInGarden()
+        service.garden = garden
+        stop = asyncio.Event()
+        task = asyncio.create_task(service.run(stop))
+        for _ in range(300):
+            if task.done():
+                task.result()
+            if service.health.ready:
+                break
+            await asyncio.sleep(0.1)
+        assert service.health.ready
+
+        # The owner signs in with the first-run password, on the stable client port.
+        client_url = f"http://127.0.0.1:{client_port}"
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{client_url}/_matrix/client/v3/login",
+                json={
+                    "type": "m.login.password",
+                    "identifier": {"type": "m.id.user", "user": owner["user_id"]},
+                    "password": owner["password"],
+                },
+            ) as response:
+                assert response.status == 200, await response.text()
+                token = (await response.json())["access_token"]
+            room = config.message_targets[0].channel
+            from urllib.parse import quote
+
+            agent = f"@_grapevine_sophia:{config.matrix.server_name}"
+            async with session.put(
+                f"{client_url}/_matrix/client/v3/rooms/{quote(room, safe='')}"
+                "/send/m.room.message/t1",
+                headers={"authorization": f"Bearer {token}"},
+                json={"msgtype": "m.text", "body": "hello", "m.mentions": {"user_ids": [agent]}},
+            ) as response:
+                assert response.status == 200
+                asked = (await response.json())["event_id"]
+            for _ in range(300):
+                if garden.invocations:
+                    break
+                await asyncio.sleep(0.1)
+        await asyncio.sleep(1)
+        stop.set()
+        await asyncio.wait_for(task, timeout=15)
+        assert len(garden.invocations) == 1
+        assert garden.invocations[0]["replyPolicy"]["replyToMessageId"] == asked
+        ledger = EventLedger(grapevine_dir / "grapevine.sqlite")
+        try:
+            assert asked in [e.payload["event"]["event_id"] for e in ledger.events()]
+        finally:
+            ledger.close()
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        status = await asyncio.to_thread(process.wait, 30)
+        log.close()
+    assert status == 0, (tmp_path / "matrix-serve.log").read_text()[-3000:]
+
+
+def test_a_home_too_deep_for_a_unix_socket_is_refused_plainly(tmp_path):
+    from grapevine.matrix_service import prepare
+
+    deep = tmp_path / ("d" * 120)
+    fake_binary = tmp_path / "tuwunel"
+    fake_binary.write_text("")
+    with pytest.raises(RuntimeError, match="too long for the Grapevine socket"):
+        prepare({"DATA_DIR": str(deep), "PORT": "1", "TUWUNEL_BIN": str(fake_binary)})

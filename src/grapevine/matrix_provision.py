@@ -84,6 +84,7 @@ def render_homeserver_config(
     database_path: Path,
     port: int,
     appservice_url: str,
+    client_port: int | None = None,
     secrets: MatrixSecrets,
     sender_localpart: str = "_grapevine",
     namespace_prefix: str = "_grapevine_",
@@ -100,7 +101,11 @@ def render_homeserver_config(
             "",
             "[global.http.listen]",
             'address = ["127.0.0.1"]',
-            f"port = {int(port)}",
+            # The engine's private port (health, Grapevine) and, when given, the stable port a
+            # person's Matrix client is pointed at.
+            "port = ["
+            + ", ".join(str(int(p)) for p in ([port] + ([client_port] if client_port else [])))
+            + "]",
             "",
             "# One machine: no federation, no key servers, no URL previews, no telemetry.",
             "[global.federation]",

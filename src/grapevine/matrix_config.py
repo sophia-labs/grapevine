@@ -61,6 +61,8 @@ class MatrixSettings:
     namespace_prefix: str
     agents: tuple[MatrixAgent, ...]
     rooms: tuple[MessageTarget, ...]  # channel = room id; topic unused (threads are per message)
+    # Where the homeserver reaches Grapevine (a Unix socket), when not over TCP.
+    appservice_socket: str | None = None
 
     @classmethod
     def from_env(cls, values: Mapping[str, str]) -> MatrixSettings:
@@ -101,6 +103,15 @@ class MatrixSettings:
             rooms.append(MessageTarget(target_id, room_id, "", label))
         if len({room.target_id for room in rooms}) != len(rooms):
             raise ValueError("two Matrix rooms share an id")
+        socket = values.get("GRAPEVINE_MATRIX_APPSERVICE_SOCKET") or None
         return cls(
-            homeserver, server_name, as_token, hs_token, sender, prefix, agents, tuple(rooms)
+            homeserver,
+            server_name,
+            as_token,
+            hs_token,
+            sender,
+            prefix,
+            agents,
+            tuple(rooms),
+            appservice_socket=socket,
         )
