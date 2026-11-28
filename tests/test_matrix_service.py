@@ -149,8 +149,13 @@ def free_port() -> int:
     not (BINARY and Path(BINARY).is_file()),
     reason="set GRAPEVINE_TEST_TUWUNEL to run the matrix service against a real homeserver",
 )
-async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_answers(tmp_path):
-    services = tmp_path / "services"
+@pytest.mark.parametrize("depth", ["short", "deep"])
+async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_answers(
+    tmp_path, depth
+):
+    # "deep": a home whose in-folder socket path would be over 108 bytes.
+    base = tmp_path if depth == "short" else tmp_path / ("d" * 120)
+    services = base / "services"
     matrix_dir, grapevine_dir = services / "matrix", services / "grapevine"
     port, client_port = free_port(), free_port()
     env = {
@@ -256,14 +261,47 @@ async def test_the_matrix_service_provisions_a_real_homeserver_and_grapevine_ans
     assert status == 0, (tmp_path / "matrix-serve.log").read_text()[-3000:]
 
 
-def test_a_home_too_deep_for_a_unix_socket_is_refused_plainly(tmp_path):
+def test_a_home_too_deep_for_a_unix_socket_gets_a_short_owner_only_socket(tmp_path):
     from grapevine.matrix_service import prepare
 
-    deep = tmp_path / ("d" * 120)
+    deep = tmp_path / ("d" * 120) / "services" / "matrix"
+    assert len(str(deep / "appservice.sock").encode()) > 108
     fake_binary = tmp_path / "tuwunel"
     fake_binary.write_text("")
-    with pytest.raises(RuntimeError, match="too long for the Grapevine socket"):
-        prepare({"DATA_DIR": str(deep), "PORT": "1", "TUWUNEL_BIN": str(fake_binary)})
+    env = {"DATA_DIR": str(deep), "PORT": "1", "TUWUNEL_BIN": str(fake_binary)}
+    first = prepare(env).socket_path
+    assert len(str(first).encode()) <= 100
+    assert mode(first.parent) == 0o700 and first.parent.stat().st_uid == os.getuid()
+    assert prepare(env).socket_path == first, "the same home keeps its socket"
+    other = prepare({**env, "DATA_DIR": str(tmp_path / ("e" * 120))}).socket_path
+    assert other != first and other.parent == first.parent
+    toml = tomllib.loads((deep / "tuwunel.toml").read_text())
+    assert toml["global"]["appservice"]["grapevine"]["url"] == f"unix://{first}"
+    short = prepare({**env, "DATA_DIR": str(tmp_path / "m")}).socket_path
+    assert short == tmp_path / "m" / "appservice.sock"
+
+
+def test_what_only_the_owner_can_fix_is_one_plain_line_and_a_clean_exit(tmp_path):
+    done = subprocess.run(
+        [sys.executable, "-m", "grapevine.cli", "matrix-serve"],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "DATA_DIR": str(tmp_path / "matrix"),
+            "PORT": str(free_port()),
+            "TUWUNEL_BIN": str(tmp_path / "missing"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, "a clean exit: the engine does not restart it"
+    assert "Traceback" not in done.stderr
+    lines = [line for line in done.stderr.splitlines() if line.strip()]
+    assert lines == [
+        "matrix: the chat server's program (bin/tuwunel in the matrix service's folder) is "
+        "missing. Reinstall the matrix service, then start it again."
+    ]
 
 
 def test_the_homeserver_runs_in_the_service_process_group(tmp_path):

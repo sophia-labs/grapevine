@@ -283,6 +283,9 @@ class GrapevineService:
         if self._health_runner is not None:
             await self._health_runner.cleanup()
             self._health_runner = None
+        socket_path = getattr(self.backend, "socket_path", None)
+        if socket_path:
+            Path(socket_path).unlink(missing_ok=True)  # noqa: ASYNC240 (once, at stop)
 
 
 async def run_service(config: Config) -> None:

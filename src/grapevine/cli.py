@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -36,7 +37,6 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    import sys
 
     if sys.argv[1:2] == ["local-setup"]:
         from .local_setup import main as local_setup_main
@@ -64,10 +64,16 @@ def main() -> None:
     elif args.command == "matrix-serve":
         import os
 
-        from .matrix_service import serve
+        from .matrix_service import NeedsTheOwner, serve
 
         keep_owner_only(dict(os.environ))
-        raise SystemExit(asyncio.run(serve(dict(os.environ))))
+        try:
+            raise SystemExit(asyncio.run(serve(dict(os.environ))))
+        except NeedsTheOwner as problem:
+            # One plain line, and a clean exit: the engine restarts a crash, never a clean exit,
+            # and this needs the owner, not a retry. (The engine has no "needs the owner" state.)
+            print(f"matrix: {problem}", file=sys.stderr, flush=True)
+            raise SystemExit(0) from None
     elif args.command == "project":
         bindings: tuple[AgentBinding, ...] = ()
         if args.agent_bindings:

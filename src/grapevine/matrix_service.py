@@ -24,12 +24,15 @@ is one, so a restart of this service, which gets a new private ``PORT``, does no
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import signal
 import socket
+import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -99,6 +102,53 @@ class _Prepared:
     client_port: int | None = None
 
 
+SOCKET_PATH_LIMIT = 100  # a Unix socket path is at most 104 (macOS) to 108 (Linux) bytes
+
+
+class NeedsTheOwner(RuntimeError):
+    """A setting or file only the owner can fix: say it in one line and stop, so the engine does
+    not restart the service into the same failure."""
+
+
+def appservice_socket_path(data_dir: Path, env: Mapping[str, str]) -> Path:
+    """Where the homeserver reaches Grapevine: a Unix socket, owner-only either way.
+
+    In the matrix service's folder when that path fits a Unix socket address; for a home too
+    deep for that, in a short owner-only folder of this user, named by a hash of the folder:
+    ``$XDG_RUNTIME_DIR/sophia-grapevine/`` (owner-only by definition) or else
+    ``<temp>/sophia-grapevine-<uid>/``, made 0700 and refused if another user owns it or it is a
+    link. A loopback port instead would let any local user reach the endpoint (the hs_token
+    still guards it); a socket in an owner-only folder keeps the file system's guard too."""
+    in_home = data_dir / "appservice.sock"
+    if len(str(in_home).encode()) <= SOCKET_PATH_LIMIT:
+        return in_home
+    name = hashlib.sha256(str(data_dir).encode()).hexdigest()[:16] + ".sock"
+    runtime = env.get("XDG_RUNTIME_DIR", "")
+    if runtime and Path(runtime).is_dir() and os.stat(runtime).st_uid == os.getuid():
+        folder = Path(runtime) / "sophia-grapevine"
+    else:
+        folder = Path(tempfile.gettempdir()) / f"sophia-grapevine-{os.getuid()}"
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        status = os.lstat(folder)
+    except OSError as error:
+        raise NeedsTheOwner(
+            f"cannot make the folder for the chat socket ({folder}): {error}"
+        ) from None
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISDIR(status.st_mode):
+        raise NeedsTheOwner(f"{folder} is not a plain folder; remove it so chat can use it")
+    if status.st_uid != os.getuid():
+        raise NeedsTheOwner(f"{folder} belongs to another user; remove it so chat can use it")
+    os.chmod(folder, 0o700)
+    path = folder / name
+    if len(str(path).encode()) > SOCKET_PATH_LIMIT:
+        raise NeedsTheOwner(
+            "the Sophia home's path is too long for the chat socket, and so is this computer's "
+            "temporary folder; use a shorter Sophia home"
+        )
+    return path
+
+
 def prepare(env: Mapping[str, str]) -> _Prepared:
     """Secrets, server name and this start's homeserver config, all owner-only in DATA_DIR."""
     data_dir = Path(env["DATA_DIR"]).resolve()
@@ -109,7 +159,7 @@ def prepare(env: Mapping[str, str]) -> _Prepared:
     if not binary.is_file():
         # The engine's `requires.commands` checks programs on PATH; this one is a file in the
         # service's own folder, so the service checks it, in the same plain words.
-        raise RuntimeError(
+        raise NeedsTheOwner(
             "the chat server's program (bin/tuwunel in the matrix service's folder) is missing. "
             "Reinstall the matrix service, then start it again."
         )
@@ -117,17 +167,12 @@ def prepare(env: Mapping[str, str]) -> _Prepared:
     os.chmod(data_dir, 0o700)
     secrets = load_or_create_secrets(data_dir / "secrets.json")
     server_name = server_name_for(data_dir, env.get("MATRIX_SERVER_NAME"))
-    socket_path = data_dir / "appservice.sock"
-    if len(str(socket_path).encode()) > 100:  # a Unix socket path is at most ~104-108 bytes
-        raise RuntimeError(
-            f"the home's path is too long for the Grapevine socket ({socket_path}); "
-            "use a shorter Sophia home"
-        )
+    socket_path = appservice_socket_path(data_dir, env)
     client_port = int(env["MATRIX_CLIENT_PORT"]) if env.get("MATRIX_CLIENT_PORT") else None
     if client_port == port:
         raise RuntimeError("MATRIX_CLIENT_PORT must differ from the engine's PORT for this service")
     if client_port is not None and not port_is_free(client_port):
-        raise RuntimeError(
+        raise NeedsTheOwner(
             f"the chat client port {client_port} is in use on this computer; set another with "
             "`gardend service env set MATRIX_CLIENT_PORT --service matrix`"
         )
@@ -195,6 +240,7 @@ def refresh_address(prepared: _Prepared, url: str) -> None:
     if path.exists():
         values = read_env_file(path)
         values["MATRIX_HOMESERVER_URL"] = url
+        values["GRAPEVINE_MATRIX_APPSERVICE_SOCKET"] = str(prepared.socket_path)
         write_owner_only(path, env_file_text(values))
 
 
