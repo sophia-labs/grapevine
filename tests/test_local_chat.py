@@ -1,8 +1,8 @@
 """Local chat under the engine's own supervisor, end to end, when ``GRAPEVINE_TEST_GARDEND`` and
-``GRAPEVINE_TEST_TUWUNEL`` name an engine (r8i or newer: the grapevine grant, Operation
-publishing and `after`) and a Tuwunel binary; with ``GRAPEVINE_TEST_COMPUTE`` (a release archive's
-``services/choreograph``) the Agent's reply is the published workflow's, through the engine's
-real operation route.
+``GRAPEVINE_TEST_TUWUNEL`` name an engine (one whose grapevine grant may invoke a published
+Operation, with Operation publishing and ``after``) and a Tuwunel binary; with
+``GRAPEVINE_TEST_COMPUTE`` (a release archive's ``services/choreograph``) the Agent's reply is
+the published workflow's, through the engine's real operation route.
 
 Each runs ``scripts/local_chat_run.py``: the services turned on the way a person would, the
 owner's set-up (``grapevine local-setup``), the owner's Matrix client finding the space and room,
@@ -81,32 +81,17 @@ def check_common(seen, victims):
 @binaries
 @compute
 def test_local_chat_with_compute_answers_through_the_operation_on_the_grant():
-    """The documented path: Grapevine holds only the owner-consented grapevine grant."""
-    try:
-        seen = run(compute=Path(COMPUTE))
-    except SCRIPT.RunError as error:
-        if error.refused and "workflow_role_insufficient" in error.refused:
-            pytest.xfail(
-                "engine: a grapevine-grant caller is minted the graph role viewer, and Compute "
-                "lets a viewer start only workspace-chat-v1 (403 workflow_role_insufficient)"
-            )
-        raise
+    """The documented path: Grapevine holds only the owner-consented grapevine grant, and the
+    reply is the published program workflow's, run by Sophia Compute through the engine's
+    operation route. (The test-override token is covered by unit tests; it proves nothing more
+    here.)"""
+    seen = run(compute=Path(COMPUTE))
     check_common(seen, ("matrix", "grapevine", "choreograph"))
-    assert seen["reply"]["content"]["body"].startswith(REPLY_PREFIX)
     assert seen["grant"] == {"grant": "grapevine", "graphs": ["grapevine"]}
-
-
-@binaries
-@compute
-def test_local_chat_with_compute_answers_through_the_operation_on_a_test_override_token():
-    """The same, with GRAPEVINE_ENGINE_TOKEN (a minted session-all token for the one graph, the
-    documented test override) in place of the grant: the whole loop with the real Compute."""
-    seen = run(compute=Path(COMPUTE), engine_token_override=True)
-    check_common(seen, ("matrix", "grapevine", "choreograph"))
-    assert seen["reply"]["content"]["body"].startswith(REPLY_PREFIX)
-    assert seen["reply"]["content"]["body"].endswith(
-        f"({seen['asked']}) and it is recorded in your graph."
-    )
+    assert "services/grapevine.env" not in seen["on_disk"], "no minted token in the home"
+    body = seen["reply"]["content"]["body"]
+    assert body.startswith(REPLY_PREFIX)
+    assert body.endswith(f"({seen['asked']}) and it is recorded in your graph.")
     assert seen["engine_operation_answer"] is None, "no stand-in answered"
     during = seen["during_compute_restart"]
     assert during["reply"].startswith(REPLY_PREFIX)
