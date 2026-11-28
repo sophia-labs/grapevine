@@ -13,7 +13,8 @@ from typing import Any
 from .identity import MessageTarget
 
 LOCALPART_RE = re.compile(r"^[a-z0-9._=/-]{1,200}$")  # the spec's historical-safe localpart set
-ROOM_ID_RE = re.compile(r"^![^\s:]{1,255}:[^\s]{1,255}$")
+# `!opaque:server` before room version 12; `!opaque` (no server) from room version 12 on.
+ROOM_ID_RE = re.compile(r"^![^\s:]{1,255}(?::[^\s]{1,255})?$")
 SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9.-]{1,230}(?::[0-9]{1,5})?$")
 
 

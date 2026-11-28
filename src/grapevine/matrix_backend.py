@@ -68,6 +68,11 @@ def normalize_matrix_event(
     else:
         return None
     event = {key: value for key, value in raw.items() if key != "unsigned"}
+    unsigned = raw.get("unsigned")
+    if isinstance(unsigned, dict) and "redacted_because" in unsigned:
+        # Delivered already redacted (a transaction sent after the redaction, or a backfill):
+        # keep the fact, not the delivery-dependent `unsigned` block.
+        event["grapevine_redacted"] = True
     payload = {"event": event}
     native_cursor = f"matrix:{server_name}:event:{event_id}"
     identity = {

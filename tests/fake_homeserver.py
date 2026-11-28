@@ -40,24 +40,31 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+# Each assumption with what a real homeserver (Tuwunel 2.1.0, tests/test_matrix_real.py) showed.
 ASSUMPTIONS = [
-    "A1 Events pushed to the service are those in rooms where its sender or a namespace user is "
-    "joined, including the events those users send themselves.",
-    "A2 A transaction carries the events in the order they were sent; one event per transaction "
-    "unless several are queued while the service is unreachable.",
-    "A3 Transaction ids are opaque strings; the fake uses increasing integers.",
-    "A4 `register` with m.login.application_service accepts `inhibit_login: true` and answers "
-    "`{user_id}`; an existing user is 400 M_USER_IN_USE.",
-    "A5 The sender user exists without registering; `whoami` with no user_id names it.",
-    "A6 `join` of a room the user is already in succeeds again (idempotent).",
-    "A7 `send` with the same user and txnId returns the first event id and sends nothing new.",
-    "A8 `/messages` with dir=b and no `from` starts at the newest event; `end` is absent at the "
-    "start of the room; state events (membership) appear in the chunk.",
-    "A9 Pushed events carry `unsigned` (with `age`), which differs between deliveries.",
-    "A10 A redaction carries `redacts` both in `content` and at the top level.",
-    "A11 Room ids are `!opaque:server`; event ids are `$opaque` (room version 4+ style).",
-    "A12 The homeserver retries an un-acknowledged transaction until it is answered 200, "
-    "without a limit, starting at 0.1 s and doubling to at most 2 s (the fake's backoff).",
+    "A1 Events pushed are those in rooms where the sender or a namespace user is joined, "
+    "including their own events. HELD; invites of namespace users are pushed too.",
+    "A2 One event per transaction unless several queued while the service was unreachable. "
+    "HELD (a transaction of 9 events after the service came up).",
+    "A3 Transaction ids are opaque strings. HELD (base64-like, not integers; the fake used "
+    "integers, now opaque).",
+    "A4 Registering an existing user is 400 M_USER_IN_USE. HELD.",
+    "A5 The sender user exists without registering; whoami with no user_id names it. HELD.",
+    "A6 Joining a room again succeeds. HELD.",
+    "A7 A repeated send with the same user and txnId returns the same event. HELD.",
+    "A8 /messages dir=b without `from` starts at the newest event. HELD (3 newest of 5); "
+    "`end` at the start of the room was not exercised.",
+    "A9 Pushed events carry `unsigned` with `age`. WRONG: `unsigned` carried "
+    "`transaction_id` (for the sender's own sends), `prev_content`, `prev_sender`, "
+    "`replaces_state`, and no `age`; the fake now sends `transaction_id` and no `age`.",
+    "A10 A redaction carries `redacts` in `content` and at the top level. HELD.",
+    "A11 Room ids are `!opaque:server`. WRONG: room version 12 ids have no server part "
+    "(`!` and 43 characters); the fake now makes those, and Grapevine accepts both.",
+    "A12 An un-acknowledged transaction is retried with the same id. HELD (every transaction "
+    "answered 500 was sent again with the same id); the backoff was not measured.",
+    "A13 (found by the real server) A transaction delivered after a redaction carries the "
+    "event already redacted (empty content): the homeserver sends an event's current form, "
+    "not its form when first queued. The fake now does too.",
 ]
 
 
@@ -87,6 +94,9 @@ class FakeHomeserver:
         self.pushed: list[tuple[str, list[str], int]] = []  # (txnId, event ids, status)
         self.calls: list[str] = []
         self._event_ids = itertools.count(1)
+        self._room_ids = itertools.count(1)
+        self._paused = asyncio.Event()
+        self._paused.set()
         self._txn_ids = itertools.count(1)
         self._outbox: asyncio.Queue[tuple[str, list[dict[str, Any]]]] = asyncio.Queue()
         self._lose_acks = 0
@@ -121,7 +131,8 @@ class FakeHomeserver:
 
     # ---- what a test does (people in the room)
     def create_room(self, localpart: str, *members: str) -> str:
-        room_id = f"!{localpart}:{self.server_name}"
+        # Room version 12 ids carry no server name (as Tuwunel 2.1.0 makes them).
+        room_id = f"!{localpart}{next(self._room_ids):040d}"
         room = self.rooms.setdefault(room_id, _Room(room_id))
         for member in members:
             self.users.add(member)
@@ -154,10 +165,20 @@ class FakeHomeserver:
         return self._append(self.rooms[room_id], sender, "m.room.message", content)["event_id"]
 
     def redact(self, room_id: str, sender: str, target: str) -> str:
-        event = self._append(
-            self.rooms[room_id], sender, "m.room.redaction", {"redacts": target}, redacts=target
-        )
+        room = self.rooms[room_id]
+        event = self._append(room, sender, "m.room.redaction", {"redacts": target}, redacts=target)
+        for original in room.events:
+            if original["event_id"] == target:
+                original["content"] = {}  # the redaction algorithm keeps no message content
+                original["_redacted_because"] = dict(event)
         return event["event_id"]
+
+    def pause_delivery(self) -> None:
+        """Hold transactions (as while the service is unreachable); ``resume_delivery`` sends."""
+        self._paused.clear()
+
+    def resume_delivery(self) -> None:
+        self._paused.set()
 
     def lose_next_ack(self) -> None:
         self._lose_acks += 1
@@ -182,7 +203,7 @@ class FakeHomeserver:
         redacts: str | None = None,
     ) -> dict[str, Any]:
         event: dict[str, Any] = {
-            "event_id": f"${next(self._event_ids)}fake",
+            "event_id": f"${next(self._event_ids):043d}",
             "type": event_type,
             "room_id": room.room_id,
             "sender": sender,
@@ -197,7 +218,7 @@ class FakeHomeserver:
             event["redacts"] = redacts
         room.events.append(event)
         if self._interested(room):
-            self._outbox.put_nowait((str(next(self._txn_ids)), [event]))
+            self._outbox.put_nowait((f"txn{next(self._txn_ids):040d}", [event]))
         return event
 
     async def _push_loop(self) -> None:
@@ -206,17 +227,11 @@ class FakeHomeserver:
             txn_id, events = await self._outbox.get()
             delay = 0.1
             while True:
+                await self._paused.wait()
                 status = 0
                 try:
-                    body = [
-                        {
-                            **event,
-                            "unsigned": {
-                                "age": int(time.time() * 1000) - event["origin_server_ts"]
-                            },
-                        }
-                        for event in events
-                    ]
+                    # Each delivery sends the events' current form (A13), `unsigned` as observed.
+                    body = [self._deliverable(event) for event in events]
                     async with self._session.put(
                         f"{self.registration.url}/_matrix/app/v1/transactions/{txn_id}",
                         headers={"authorization": f"Bearer {self.registration.hs_token}"},
@@ -234,6 +249,18 @@ class FakeHomeserver:
                     break
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 2.0)
+
+    @staticmethod
+    def _deliverable(event: dict[str, Any]) -> dict[str, Any]:
+        out = {key: value for key, value in event.items() if not key.startswith("_")}
+        unsigned: dict[str, Any] = {}
+        if "_transaction_id" in event:
+            unsigned["transaction_id"] = event["_transaction_id"]
+        if "_redacted_because" in event:
+            unsigned["redacted_because"] = event["_redacted_because"]
+        if unsigned:
+            out["unsigned"] = unsigned
+        return out
 
     def _caller(self, request: web.Request) -> str | web.Response:
         self.calls.append(f"{request.method} {request.path}")
@@ -299,6 +326,7 @@ class FakeHomeserver:
             return web.json_response({"event_id": self.sent_by_txn[key]})
         content = await request.json()
         event = self._append(room, caller, unquote(request.match_info["type"]), content)
+        event["_transaction_id"] = request.match_info["txn"]
         self.sent_by_txn[key] = event["event_id"]
         return web.json_response({"event_id": event["event_id"]})
 
@@ -315,7 +343,7 @@ class FakeHomeserver:
             )
         limit = int(request.query.get("limit", "10"))
         start = int(request.query.get("from", str(len(room.events))))
-        newest_first = list(reversed(room.events[:start]))[:limit]
+        newest_first = [self._deliverable(e) for e in reversed(room.events[:start])][:limit]
         end = start - len(newest_first)
         body: dict[str, Any] = {"chunk": newest_first, "start": str(start)}
         if end > 0:

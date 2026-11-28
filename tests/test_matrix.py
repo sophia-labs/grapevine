@@ -304,3 +304,23 @@ def test_the_matrix_settings_refuse_what_does_not_belong(tmp_path):
     outside = json.dumps([{"localpart": "sophia", "agentRef": "urn:sophia:agent:x"}])
     with pytest.raises(ValueError, match="namespace"):
         Config.from_env({**base, "GRAPEVINE_MATRIX_AGENTS_JSON": outside})
+
+
+async def test_an_event_redacted_before_delivery_arrives_redacted_and_marked(world):
+    run = Running(world.service())
+    await run.ready()
+    world.hs.pause_delivery()
+    said = world.hs.say(world.room, PERSON, "soon gone")
+    gone = world.hs.redact(world.room, PERSON, said)
+    world.hs.resume_delivery()
+    await until(lambda: gone in [eid for _, eid in kinds_for(world.data_dir)])
+    await run.close()
+    ledger = EventLedger(world.data_dir / "grapevine.sqlite")
+    try:
+        events = {e.payload["event"]["event_id"]: e for e in ledger.events()}
+    finally:
+        ledger.close()
+    assert events[said].kind == "matrix.message.upsert"
+    assert events[said].payload["event"]["content"] == {}
+    assert events[said].payload["event"]["grapevine_redacted"] is True
+    assert events[gone].kind == "matrix.message.redact"
