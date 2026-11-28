@@ -1,5 +1,6 @@
 """Local chat under the engine's own supervisor, end to end, when ``GRAPEVINE_TEST_GARDEND`` and
-``GRAPEVINE_TEST_TUWUNEL`` name an engine (r8e or newer) and a Tuwunel binary.
+``GRAPEVINE_TEST_TUWUNEL`` name an engine (r8g or newer: the
+grapevine grant) and a Tuwunel binary.
 
 It runs ``scripts/local_chat_run.py``: the ``matrix`` and ``grapevine`` services turned on the way
 a person would, the owner's Matrix client finding the space and room, a mention answered in its
@@ -45,6 +46,10 @@ def test_local_chat_under_the_engine_supervisor():
     finally:
         print("\n".join(lines))
         shutil.rmtree(workdir, ignore_errors=True)
+    assert seen["without_consent"]["state"] == "stopped"
+    assert "--grant grapevine --graph grapevine" in seen["without_consent"]["said"]
+    assert seen["grant"] == {"grant": "grapevine", "graphs": ["grapevine"]}
+    assert "services/grapevine.env" not in seen["on_disk"], "no minted token in the home"
     agent = "@_grapevine_sophia:sophia.localhost"
     assert seen["reply"]["sender"] == agent
     relation = seen["reply"]["content"]["m.relates_to"]

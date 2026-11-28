@@ -9,7 +9,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .canonical import canonical_json
-from .config import Config, keep_owner_only
+from .config import Config, keep_owner_only, local_consent_given
 from .ledger import EventLedger
 from .projector import AgentBinding, project
 from .service import run_service
@@ -42,6 +42,8 @@ def main() -> None:
         env = dict(os.environ)
         if env.get("GRAPEVINE_MODE") == "local":
             keep_owner_only(env)
+            if not local_consent_given(env):
+                raise SystemExit(0)
         if env.get("GRAPEVINE_MODE") == "local" and env.get("GRAPEVINE_BACKEND") == "matrix":
             from .matrix_service import wait_for_matrix
 

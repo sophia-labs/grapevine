@@ -10,6 +10,7 @@
   "healthPath": "/healthz",
   "proxyMount": "/services/grapevine",
   "memberAccess": "none",
+  "requestsGrant": "grapevine",
   "env": [
     {
       "name": "GRAPEVINE_MODE",

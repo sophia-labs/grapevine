@@ -105,7 +105,13 @@ class GrapevineService:
         self.backend.check_bindings(self.config.agent_bindings)
         if self.garden is not None:
             await self.garden.start()
-            await self.garden.bind(minimum_role="editor")
+            # Hosted: the gateway's role for the graph is the authority, and Grapevine needs an
+            # editor's. Local: the owner-consented grapevine grant is (RDF updates and operation
+            # invoke on one graph), and the engine reports such a token's role as "viewer", since
+            # it holds none of the authoring writes; seeing the graph is the check here.
+            await self.garden.bind(
+                minimum_role="viewer" if self.config.mode == "local" else "editor"
+            )
             self.health.garden_bound = True
         self.health.ready = True
         try:

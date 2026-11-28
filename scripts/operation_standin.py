@@ -31,7 +31,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from grapevine.config import Config, keep_owner_only
+from grapevine.config import Config, keep_owner_only, local_consent_given
 from grapevine.matrix_service import wait_for_matrix
 from grapevine.service import GrapevineService
 
@@ -91,6 +91,8 @@ def standin(garden: Any, config: Config) -> None:
 async def main() -> int:
     env = dict(os.environ)
     keep_owner_only(env)
+    if not local_consent_given(env):
+        return 0
     if not await wait_for_matrix(env):
         log.error("the matrix service did not come up; is it enabled?")
         return 1

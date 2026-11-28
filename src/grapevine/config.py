@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,17 +178,15 @@ class Config:
         if values.get("GARDEN_SERVICE_HOST") and not values.get("GRAPEVINE_HEALTH_HOST"):
             hosted["GRAPEVINE_HEALTH_HOST"] = values["GARDEN_SERVICE_HOST"]
         engine = values.get("GARDEN_LOOPBACK_API_URL", "")
-        token = values.get("GRAPEVINE_ENGINE_TOKEN", "")
         publish = _boolean(values.get("GRAPEVINE_PUBLISH_ENABLED"), default=True)
         if publish and not engine:
             raise ValueError(
                 "local Grapevine publishes through GARDEN_LOOPBACK_API_URL (the engine sets it)"
             )
-        if publish and not token:
-            raise ValueError(
-                "local Grapevine needs GRAPEVINE_ENGINE_TOKEN, an engine token with RDF "
-                "updates (gardend service env set GRAPEVINE_ENGINE_TOKEN --service grapevine)"
-            )
+        token = ""
+        if publish:
+            token, graph = local_engine_credentials(values)
+            hosted["GRAPEVINE_GRAPH_ID"] = graph
         hosted["GRAPEVINE_PUBLISH_ENABLED"] = "false"
         backend = values.get("GRAPEVINE_BACKEND", "zulip") or "zulip"
         if backend not in BACKENDS:
@@ -240,6 +239,61 @@ class Config:
             on_behalf_of="",
             api_enabled=False,
         )
+
+
+GRANT = "grapevine"
+
+
+class ConsentMissing(ValueError):
+    """The owner has not given Grapevine its grant: nothing should run, and the message says
+    what to run."""
+
+
+def local_engine_credentials(values: Mapping[str, str]) -> tuple[str, str]:
+    """The token and graph local Grapevine uses with the engine.
+
+    The documented path: the owner consented (``gardend service enable grapevine --grant
+    grapevine --graph <id>``), so the engine gives this service's own token
+    (``MNEMOSYNE_MCP_ACCESS_TOKEN``) the ``grapevine`` grant on that one graph and says so in
+    ``SOPHIA_SERVICE_GRANT`` and ``SOPHIA_SERVICE_GRAPHS``. ``GRAPEVINE_ENGINE_TOKEN`` (with
+    ``GRAPEVINE_GRAPH_ID``) is an explicit override for tests and development only."""
+    wanted = values.get("GRAPEVINE_GRAPH_ID", "")
+    override = values.get("GRAPEVINE_ENGINE_TOKEN", "")
+    if override:
+        return override, wanted or "grapevine"
+    grant = values.get("SOPHIA_SERVICE_GRANT", "")
+    graphs = [g for g in values.get("SOPHIA_SERVICE_GRAPHS", "").split(",") if g.strip()]
+    token = values.get("MNEMOSYNE_MCP_ACCESS_TOKEN", "")
+    run = f"gardend service enable grapevine --grant {GRANT} --graph {wanted or 'grapevine'}"
+    if grant != GRANT or not graphs or not token:
+        raise ConsentMissing(
+            "Grapevine has not been given its grant, so it does not start. To let it write "
+            f"the conversation into one graph and ask its Agents, run: {run}"
+        )
+    if len(graphs) != 1:
+        raise ConsentMissing(
+            f"Grapevine works on one graph and was given {len(graphs)} ({', '.join(graphs)}). "
+            f"Give it one: {run}"
+        )
+    graph = graphs[0].strip()
+    if wanted and wanted != graph:
+        raise ConsentMissing(
+            f"GRAPEVINE_GRAPH_ID says {wanted!r} but the grant is for {graph!r}. Run: {run}"
+        )
+    return token, graph
+
+
+def local_consent_given(env: Mapping[str, str]) -> bool:
+    """Before local Grapevine starts: whether it may. If not, say what to run and exit cleanly
+    (status 0), so the engine does not restart it into the same refusal."""
+    if not _boolean(env.get("GRAPEVINE_PUBLISH_ENABLED"), default=True):
+        return True
+    try:
+        local_engine_credentials(env)
+    except ConsentMissing as missing:
+        print(f"grapevine: {missing}", file=sys.stderr, flush=True)
+        return False
+    return True
 
 
 def keep_owner_only(env: Mapping[str, str]) -> None:

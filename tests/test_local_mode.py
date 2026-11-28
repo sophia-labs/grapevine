@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from grapevine.config import Config
+from grapevine.config import Config, ConsentMissing, local_consent_given
 from grapevine.garden import GardenClient, GardenError
 
 
@@ -19,7 +21,11 @@ def engine_env(tmp_path, **extra):
         "ZULIP_SITE": "https://example.zulipchat.com",
         "ZULIP_EMAIL": "grapevine-bot@example.zulipchat.com",
         "ZULIP_API_KEY": "bot-key",
-        "GRAPEVINE_ENGINE_TOKEN": "engine-token",
+        # The owner consented (gardend service enable grapevine --grant grapevine --graph
+        # grapevine): the engine gives this service's own token the grant and says so.
+        "MNEMOSYNE_MCP_ACCESS_TOKEN": "engine-token",
+        "SOPHIA_SERVICE_GRANT": "grapevine",
+        "SOPHIA_SERVICE_GRAPHS": "grapevine",
     }
     env.update(extra)
     return env
@@ -64,10 +70,11 @@ def test_local_mode_refuses_hosted_settings(tmp_path, name, value):
         Config.from_env(engine_env(tmp_path, **{name: value}))
 
 
-def test_local_mode_needs_its_engine_and_a_token_to_publish(tmp_path):
+def test_local_mode_needs_its_engine_and_the_owners_consent_to_publish(tmp_path):
     env = engine_env(tmp_path)
-    del env["GRAPEVINE_ENGINE_TOKEN"]
-    with pytest.raises(ValueError, match="GRAPEVINE_ENGINE_TOKEN"):
+    del env["SOPHIA_SERVICE_GRANT"], env["SOPHIA_SERVICE_GRAPHS"]
+    run = "gardend service enable grapevine --grant grapevine --graph grapevine"
+    with pytest.raises(ConsentMissing, match=re.escape(run)):
         Config.from_env(env)
     del env["GARDEN_LOOPBACK_API_URL"]
     with pytest.raises(ValueError, match="GARDEN_LOOPBACK_API_URL"):
@@ -122,3 +129,34 @@ async def test_a_hosted_engine_is_not_taken_for_a_local_one():
     async with TestServer(app, host="127.0.0.1") as server:
         with pytest.raises(GardenError, match="not a local engine"):
             await GardenClient.local_owner(str(server.make_url("")).rstrip("/"), token="t")
+
+
+def test_the_consented_grant_names_the_graph_and_the_token(tmp_path):
+    config = Config.from_env(engine_env(tmp_path, SOPHIA_SERVICE_GRAPHS="family"))
+    assert config.graph_id == "family" and config.gateway_service_token == "engine-token"
+
+
+def test_more_than_one_graph_or_another_graph_is_refused_plainly(tmp_path):
+    with pytest.raises(ConsentMissing, match="one graph and was given 2 \\(a, b\\)"):
+        Config.from_env(engine_env(tmp_path, SOPHIA_SERVICE_GRAPHS="a,b"))
+    with pytest.raises(ConsentMissing, match="the grant is for 'a'"):
+        Config.from_env(engine_env(tmp_path, SOPHIA_SERVICE_GRAPHS="a", GRAPEVINE_GRAPH_ID="b"))
+    with pytest.raises(ConsentMissing, match="--grant grapevine"):
+        Config.from_env(engine_env(tmp_path, SOPHIA_SERVICE_GRANT="member"))
+
+
+def test_the_explicit_override_is_for_tests(tmp_path):
+    env = engine_env(tmp_path, GRAPEVINE_ENGINE_TOKEN="minted", GRAPEVINE_GRAPH_ID="lab")
+    del env["SOPHIA_SERVICE_GRANT"], env["SOPHIA_SERVICE_GRAPHS"]
+    config = Config.from_env(env)
+    assert config.gateway_service_token == "minted" and config.graph_id == "lab"
+
+
+def test_without_consent_grapevine_says_what_to_run_and_does_not_start(tmp_path, capsys):
+    env = engine_env(tmp_path)
+    del env["SOPHIA_SERVICE_GRANT"]
+    assert local_consent_given(env) is False
+    assert "gardend service enable grapevine --grant grapevine --graph grapevine" in (
+        capsys.readouterr().err
+    )
+    assert local_consent_given(engine_env(tmp_path)) is True

@@ -4,14 +4,16 @@
 
 It makes a throwaway Sophia home, places the ``matrix`` and ``grapevine`` services in a services
 folder, starts the engine on a free loopback port, turns both services on the way a person would
-(``gardend service env set``, ``gardend service enable``), and then talks as the owner's Matrix
-client: signs in with the first-run password, finds the space and its room, mentions the Agent,
+(``gardend service enable matrix``; ``gardend service enable grapevine --grant grapevine --graph
+grapevine``, the owner's consent, after showing that without it Grapevine says what to run and
+does not start; no token is minted), and then talks as the owner's Matrix client: signs in
+with the first-run password, finds the space and its room, mentions the Agent,
 and reads the thread. It checks that the message became testimony in the local graph (a SPARQL
 query through the engine's door), crashes each service once and watches the engine restart it,
 stops the engine and checks that nothing it started is left. Each step prints what it saw.
 
-The Agent's Operation is answered by a stand-in (``scripts/operation_standin.py``): on engine r8e
-an Operation the engine can execute cannot be published into a graph yet. The run says so.
+The Agent's Operation is answered by a stand-in (``scripts/operation_standin.py``): on engines
+up to r8g an Operation the engine can execute cannot be published into a graph yet. The run says so.
 
 Nothing listens beyond 127.0.0.1; the homeserver's federation and outbound lookups are off. The
 home is deleted at the end unless ``--keep`` is given.
@@ -210,6 +212,13 @@ def run(
                 started[service_id].add(int(body["pid"]))
             return body
 
+        def logs_say(needle: str) -> str | None:
+            code, body = http("GET", f"{url}/api/services/grapevine/logs?tail=50", token=key)
+            for line in (body or {}).get("lines", []) if code == 200 else []:
+                if needle in line.get("line", ""):
+                    return line["line"]
+            return None
+
         before = {sid: status(sid) for sid in ("matrix", "grapevine")}
         say(
             "3. configured, not started: "
@@ -227,30 +236,7 @@ def run(
                 http("POST", f"{url}/o/user:owner/g/grapevine/activate", {}, token=key)[0] == 200
             ),
         )
-        minted = json.loads(
-            cli(
-                "token",
-                "create",
-                "--label",
-                "grapevine",
-                "--grant",
-                "session-all",
-                "--graph",
-                "grapevine",
-                "--json",
-            )
-        )
-        token = minted["token"]
         client_port = free_port()
-        cli(
-            "service",
-            "env",
-            "set",
-            "GRAPEVINE_ENGINE_TOKEN",
-            "--service",
-            "grapevine",
-            stdin=token + "\n",
-        )
         cli(
             "service",
             "env",
@@ -260,11 +246,26 @@ def run(
             "matrix",
             stdin=f"{client_port}\n",
         )
-        names = cli("service", "env", "list", "--service", "grapevine")
-        say(f"4. graph grapevine; a token for it only; service env (names only): {names!r}")
+        say(f"4. graph grapevine; the chat client port set to {client_port} (a free one)")
+
+        # Without the owner's consent Grapevine says what to run and does not start.
+        cli("service", "enable", "grapevine")
+        said = until(
+            "Grapevine to refuse without consent", lambda: logs_say("--grant grapevine"), within=30
+        )
+        refused = until(
+            "Grapevine stopped",
+            lambda: (lambda s: s if s.get("state") == "stopped" else None)(status("grapevine")),
+            within=30,
+        )
+        seen["without_consent"] = {"state": refused.get("state"), "said": said}
+        say(f"5. enabled without consent: grapevine {refused.get('state')}; it said: {said}")
 
         cli("service", "enable", "matrix")
-        cli("service", "enable", "grapevine")
+        cli("service", "enable", "grapevine", "--grant", "grapevine", "--graph", "grapevine")
+        grant = json.loads((home / "services" / "grapevine.grant.json").read_text())
+        seen["grant"] = grant
+        say(f"6. enabled matrix, and grapevine with consent: grapevine.grant.json {grant}")
         matrix_dir = home / "services" / "matrix"
         until("provisioning", lambda: (matrix_dir / "provisioned.json").exists(), within=120)
         running = until(
@@ -285,7 +286,7 @@ def run(
         seen["pids"]["grapevine"] = status("grapevine")["pid"]
         seen["pids"]["tuwunel"] = descendants(seen["pids"]["matrix"])
         say(
-            f"5. enabled and running: matrix pid {seen['pids']['matrix']} (homeserver "
+            f"7. enabled and running: matrix pid {seen['pids']['matrix']} (homeserver "
             f"{seen['pids']['tuwunel']}), grapevine pid {seen['pids']['grapevine']}; "
             f"health through the engine: matrix {homeserver_health[0]}, "
             f"grapevine ready={grapevine_health.get('ready')}"
@@ -328,7 +329,7 @@ def run(
             token=access,
         )[1]["joined"]
         say(
-            f"6. signed in as {owner['user_id']} at {client}; space {space}, room {room}; "
+            f"8. signed in as {owner['user_id']} at {client}; space {space}, room {room}; "
             f"members {sorted(members)}"
         )
 
@@ -360,7 +361,7 @@ def run(
         asked, answer = ask("Sophia, is the fence holding?", "ask-1")
         seen["asked"], seen["reply"] = asked, answer
         say(
-            f"7. sent {asked} mentioning {agent}; in its thread, from {answer['sender']}: "
+            f"9. sent {asked} mentioning {agent}; in its thread, from {answer['sender']}: "
             f"{answer['content']['body']!r}"
         )
 
@@ -376,13 +377,13 @@ def run(
                     "<http://mnemosyne.dev/grapevine#nativeCursor> ?cursor . "
                     f'FILTER(STRENDS(STR(?cursor), ":event:{asked}")) }} }}'
                 },
-                token=token,
+                token=key,
             )
             return body["rows"] if code == 200 and body.get("rows") else None
 
         rows = until("the testimony", testimony, within=60)
         seen["testimony_rows"] = len(rows)
-        say(f"8. through the door, with Grapevine's token: {len(rows)} source event(s) in {lane}")
+        say(f"10. through the door (the owner's key): {len(rows)} source event(s) in {lane}")
 
         log_tail = http("GET", f"{url}/api/services/grapevine/logs?tail=200", token=key)[1]
         standin_lines = [
@@ -392,7 +393,7 @@ def run(
         ]
         seen["engine_operation_answer"] = standin_lines[-1] if standin_lines else None
         say(
-            "9. the engine's operation route said (stand-in answered): "
+            "11. the engine's operation route said (stand-in answered): "
             f"{seen['engine_operation_answer']}"
         )
 
@@ -433,7 +434,7 @@ def run(
                 "reply": answer["content"]["body"],
             }
             say(
-                f"10. killed {victim} (pid {old['pid']}, SIGKILL); the engine restarted it as pid "
+                f"12. killed {victim} (pid {old['pid']}, SIGKILL); the engine restarted it as pid "
                 f"{fresh['pid']} (restarts {fresh.get('restarts')}); asked again ({again}), "
                 f"the Agent answered in the thread"
             )
@@ -441,7 +442,8 @@ def run(
         if key:
             for service_id in ("matrix", "grapevine"):
                 code, body = http("GET", f"{url}/api/services/{service_id}/logs?tail=30", token=key)
-                say(f"   {service_id} log ({code}): {json.dumps(body)[-3000:]}")
+                for line in (body or {}).get("lines", [])[-30:] if code == 200 else []:
+                    say(f"   {service_id}: {line.get('line', '')[-300:]}")
         raise
     finally:
         engine_tree = [engine.pid, *descendants(engine.pid)] if engine.poll() is None else []
@@ -459,7 +461,7 @@ def run(
         seen["left_by_path"] = processes_under(workdir)
         seen["all_service_pids"] = {k: sorted(v) for k, v in started.items()}
         say(
-            f"11. stopped the engine (SIGTERM, exit {engine.returncode}); of the "
+            f"13. stopped the engine (SIGTERM, exit {engine.returncode}); of the "
             f"{len(engine_tree)} processes it ran, still alive: {seen['left_running'] or 'none'}; "
             f"processes naming this run's folder: {seen['left_by_path'] or 'none'}"
         )
@@ -469,7 +471,7 @@ def run(
         if path.is_file() and "database" not in path.parts
     )
     seen["on_disk"] = on_disk
-    say(f"12. left in the home (the homeserver's database aside): {on_disk}")
+    say(f"14. left in the home (the homeserver's database aside): {on_disk}")
     return seen
 
 
