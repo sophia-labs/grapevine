@@ -196,9 +196,7 @@ class Config:
         if backend == "matrix":
             # The matrix service writes Grapevine's settings into its own folder of the home;
             # what the environment says wins.
-            settings_file = values.get("GRAPEVINE_MATRIX_SETTINGS_FILE") or (
-                str(Path(data_dir).parent / "matrix" / "grapevine.env") if data_dir else ""
-            )
+            settings_file = matrix_settings_file(values)
             if settings_file and Path(settings_file).is_file():
                 from .matrix_service import read_env_file
 
@@ -242,6 +240,26 @@ class Config:
             on_behalf_of="",
             api_enabled=False,
         )
+
+
+def keep_owner_only(env: Mapping[str, str]) -> None:
+    """Local services keep people's messages and secrets: everything this process writes is the
+    owner's alone (umask 077), and so is the service's folder, which the engine makes 0755."""
+    os.umask(0o077)
+    data_dir = env.get("DATA_DIR")
+    if data_dir and Path(data_dir).is_dir():
+        os.chmod(data_dir, 0o700)
+        for path in Path(data_dir).glob("grapevine.sqlite*"):
+            os.chmod(path, 0o600)
+
+
+def matrix_settings_file(values: Mapping[str, str]) -> str:
+    """Where the matrix service keeps Grapevine's Matrix settings: its own folder of the home,
+    beside Grapevine's (``<profile>/services/matrix/grapevine.env``), unless one is named."""
+    data_dir = values.get("DATA_DIR", "")
+    return values.get("GRAPEVINE_MATRIX_SETTINGS_FILE") or (
+        str(Path(data_dir).parent / "matrix" / "grapevine.env") if data_dir else ""
+    )
 
 
 def _required(values: dict[str, str] | os._Environ[str], name: str) -> str:

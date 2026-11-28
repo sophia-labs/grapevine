@@ -8,19 +8,27 @@ loopback port the homeserver must listen on). It:
 2. writes the homeserver's config (``tuwunel.toml``, owner-only) for this start's port, with
    Grapevine registered as the application service at a Unix socket in ``DATA_DIR``
    (``appservice.sock``), so Grapevine needs no port the homeserver must know;
-3. starts the homeserver (``TUWUNEL_BIN``) in its own process group and waits for it;
+3. starts the homeserver (``TUWUNEL_BIN``) as its child, in the process group the engine gave
+   this service (so the engine's stop, and its clean-up after a crash, end the homeserver too),
+   and waits for it;
 4. provisions once (``provisioned.json`` marks it): the owner, the space and room, the Agents;
    and writes ``grapevine.env`` (Grapevine's Matrix settings) and ``owner.json`` (the owner's
    user id and first-run password), both owner-only;
-5. supervises the homeserver: SIGTERM or SIGINT stop it (its whole group); its exit is ours.
+5. supervises the homeserver: SIGTERM or SIGINT stop it; its exit is ours (a crash of the
+   homeserver is a crash of this service, which the engine restarts).
+
+Grapevine reaches the homeserver at the stable client port (``MATRIX_CLIENT_PORT``) when there
+is one, so a restart of this service, which gets a new private ``PORT``, does not move it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
+import socket
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -88,6 +96,7 @@ class _Prepared:
     socket_path: Path
     config: Path
     binary: Path
+    client_port: int | None = None
 
 
 def prepare(env: Mapping[str, str]) -> _Prepared:
@@ -109,6 +118,14 @@ def prepare(env: Mapping[str, str]) -> _Prepared:
             f"the home's path is too long for the Grapevine socket ({socket_path}); "
             "use a shorter Sophia home"
         )
+    client_port = int(env["MATRIX_CLIENT_PORT"]) if env.get("MATRIX_CLIENT_PORT") else None
+    if client_port == port:
+        raise RuntimeError("MATRIX_CLIENT_PORT must differ from the engine's PORT for this service")
+    if client_port is not None and not port_is_free(client_port):
+        raise RuntimeError(
+            f"the chat client port {client_port} is in use on this computer; set another with "
+            "`gardend service env set MATRIX_CLIENT_PORT --service matrix`"
+        )
     config = data_dir / "tuwunel.toml"
     write_owner_only(
         config,
@@ -116,21 +133,38 @@ def prepare(env: Mapping[str, str]) -> _Prepared:
             server_name=server_name,
             database_path=data_dir / "database",
             port=port,
-            client_port=int(env["MATRIX_CLIENT_PORT"]) if env.get("MATRIX_CLIENT_PORT") else None,
+            client_port=client_port,
             appservice_url=f"unix://{socket_path}",
             secrets=secrets,
         ),
     )
-    return _Prepared(data_dir, port, secrets, server_name, socket_path, config, binary)
+    return _Prepared(data_dir, port, secrets, server_name, socket_path, config, binary, client_port)
 
 
 def start_homeserver(prepared: _Prepared) -> subprocess.Popen:
-    """The homeserver as this user, in its own process group, with a minimal environment."""
+    """The homeserver as this user, with a minimal environment, in this process's group: the
+    engine ends a service's whole group, so the homeserver never outlives this service."""
     return subprocess.Popen(
         [str(prepared.binary), "-c", str(prepared.config)],
         env={"PATH": "/usr/bin:/bin", "HOME": str(prepared.data_dir)},
-        start_new_session=True,
+        stdin=subprocess.DEVNULL,
     )
+
+
+def port_is_free(port: int) -> bool:
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def grapevine_homeserver_url(prepared: _Prepared) -> str:
+    """Where Grapevine reaches the homeserver: the stable client port when there is one."""
+    port = prepared.client_port or prepared.port
+    return f"http://127.0.0.1:{port}"
 
 
 def record_first_run(prepared: _Prepared, done: Provisioned, agents: list, url: str) -> None:
@@ -151,7 +185,7 @@ def record_first_run(prepared: _Prepared, done: Provisioned, agents: list, url: 
 
 
 def refresh_address(prepared: _Prepared, url: str) -> None:
-    """The port can change between starts: keep Grapevine's homeserver address current."""
+    """The ports can change between starts: keep Grapevine's homeserver address current."""
     path = prepared.data_dir / "grapevine.env"
     if path.exists():
         values = read_env_file(path)
@@ -167,16 +201,15 @@ async def serve(env: Mapping[str, str]) -> int:
 
     def stop() -> None:
         stopping.set()
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if process.poll() is None:
+            process.terminate()
 
     for value in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(value, stop)
     try:
         url = f"http://127.0.0.1:{prepared.port}"
         await wait_until_up(url, process)
+        address = grapevine_homeserver_url(prepared)
         provisioned = (prepared.data_dir / "provisioned.json").exists()  # noqa: ASYNC240
         if not provisioned and not stopping.is_set():
             agents = json.loads(env.get("GRAPEVINE_MATRIX_AGENTS_JSON", json.dumps(DEFAULT_AGENTS)))
@@ -186,18 +219,22 @@ async def serve(env: Mapping[str, str]) -> int:
                 secrets=prepared.secrets,
                 agents=[agent["localpart"] for agent in agents],
             )
-            await asyncio.to_thread(record_first_run, prepared, done, agents, url)
+            await asyncio.to_thread(record_first_run, prepared, done, agents, address)
         else:
-            await asyncio.to_thread(refresh_address, prepared, url)
+            await asyncio.to_thread(refresh_address, prepared, address)
         status = await asyncio.to_thread(process.wait)
-        return 0 if stopping.is_set() else status
+        if stopping.is_set():
+            return 0
+        # The homeserver ended on its own: a crash of this service (nonzero), for the engine
+        # to restart. A signal shows as a negative status; report it as 1.
+        return status if status > 0 else 1
     finally:
         if process.poll() is None:
             stop()
             try:
                 await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=20)
             except TimeoutError:
-                os.killpg(process.pid, signal.SIGKILL)
+                process.kill()
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -208,3 +245,38 @@ def read_env_file(path: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         values[key.strip()] = value
     return values
+
+
+async def wait_for_matrix(
+    env: Mapping[str, str], *, within: float = 300.0, poll: float = 0.5
+) -> bool:
+    """Before local Grapevine starts on the Matrix backend: wait until the matrix service has
+    provisioned (its settings file exists) and the homeserver answers. The engine starts its
+    services in no particular order and has no "after", so Grapevine waits here rather than
+    crash until the homeserver is up. False when it did not come within ``within`` seconds."""
+    from .config import matrix_settings_file
+
+    path = Path(matrix_settings_file(env)) if matrix_settings_file(env) else None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within
+    said = False
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
+        while True:
+            url = env.get("MATRIX_HOMESERVER_URL")
+            if not url and path is not None and path.is_file():
+                url = read_env_file(path).get("MATRIX_HOMESERVER_URL")
+            if url:
+                try:
+                    async with session.get(f"{url}/_matrix/client/versions") as response:
+                        if response.status == 200:
+                            return True
+                except (aiohttp.ClientError, TimeoutError, OSError):
+                    pass
+            if not said:
+                logging.getLogger(__name__).info(
+                    "waiting for the matrix service (settings at %s)", path or "the environment"
+                )
+                said = True
+            if loop.time() > deadline:
+                return False
+            await asyncio.sleep(poll)

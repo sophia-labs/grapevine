@@ -261,3 +261,104 @@ def test_a_home_too_deep_for_a_unix_socket_is_refused_plainly(tmp_path):
     fake_binary.write_text("")
     with pytest.raises(RuntimeError, match="too long for the Grapevine socket"):
         prepare({"DATA_DIR": str(deep), "PORT": "1", "TUWUNEL_BIN": str(fake_binary)})
+
+
+def test_the_homeserver_runs_in_the_service_process_group(tmp_path):
+    """The engine ends a service's whole process group; the homeserver must be in it, or a crash
+    of the matrix service would leave it running (holding its ports and database)."""
+    from grapevine.matrix_service import prepare, start_homeserver
+
+    fake = tmp_path / "tuwunel"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o700)
+    prepared = prepare({"DATA_DIR": str(tmp_path / "m"), "PORT": "1", "TUWUNEL_BIN": str(fake)})
+    child = start_homeserver(prepared)
+    try:
+        assert os.getpgid(child.pid) == os.getpgid(0)
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_grapevine_is_pointed_at_the_stable_client_port(tmp_path):
+    from grapevine.matrix_service import grapevine_homeserver_url, prepare
+
+    fake = tmp_path / "tuwunel"
+    fake.write_text("")
+    client = free_port()
+    env = {"DATA_DIR": str(tmp_path / "m"), "PORT": "47001", "TUWUNEL_BIN": str(fake)}
+    assert grapevine_homeserver_url(prepare(env)) == "http://127.0.0.1:47001"
+    env["MATRIX_CLIENT_PORT"] = str(client)
+    assert grapevine_homeserver_url(prepare(env)) == f"http://127.0.0.1:{client}"
+
+
+def test_a_busy_client_port_is_refused_plainly(tmp_path):
+    from grapevine.matrix_service import prepare
+
+    fake = tmp_path / "tuwunel"
+    fake.write_text("")
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        with pytest.raises(RuntimeError, match=f"client port {port} is in use"):
+            prepare(
+                {
+                    "DATA_DIR": str(tmp_path / "m"),
+                    "PORT": "1",
+                    "TUWUNEL_BIN": str(fake),
+                    "MATRIX_CLIENT_PORT": str(port),
+                }
+            )
+
+
+async def test_grapevine_waits_for_the_matrix_service_instead_of_crashing(tmp_path):
+    from aiohttp import web
+
+    from grapevine.matrix_service import wait_for_matrix
+
+    data_dir = tmp_path / "services" / "grapevine"
+    env = {"DATA_DIR": str(data_dir)}
+    assert await wait_for_matrix(env, within=0.3, poll=0.05) is False
+
+    async def versions(_request):
+        return web.json_response({"versions": []})
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = free_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    try:
+
+        async def provision_later() -> None:
+            await asyncio.sleep(0.3)
+            write_owner_only(
+                tmp_path / "services" / "matrix" / "grapevine.env",
+                env_file_text({"MATRIX_HOMESERVER_URL": f"http://127.0.0.1:{port}"}),
+            )
+
+        later = asyncio.create_task(provision_later())
+        assert await wait_for_matrix(env, within=10, poll=0.05) is True
+        await later
+    finally:
+        await runner.cleanup()
+
+
+def test_a_local_service_keeps_its_folder_and_files_owner_only(tmp_path):
+    from grapevine.config import keep_owner_only
+
+    data_dir = tmp_path / "grapevine"
+    data_dir.mkdir(mode=0o755)
+    os.chmod(data_dir, 0o755)
+    (data_dir / "grapevine.sqlite").write_text("")
+    os.chmod(data_dir / "grapevine.sqlite", 0o644)
+    previous = os.umask(0o022)
+    try:
+        keep_owner_only({"DATA_DIR": str(data_dir)})
+        assert mode(data_dir) == 0o700 and mode(data_dir / "grapevine.sqlite") == 0o600
+        (data_dir / "new").write_text("")
+        assert mode(data_dir / "new") == 0o600
+    finally:
+        os.umask(previous)

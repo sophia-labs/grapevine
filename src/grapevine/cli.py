@@ -9,7 +9,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .canonical import canonical_json
-from .config import Config
+from .config import Config, keep_owner_only
 from .ledger import EventLedger
 from .projector import AgentBinding, project
 from .service import run_service
@@ -37,12 +37,23 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     if args.command == "serve":
+        import os
+
+        env = dict(os.environ)
+        if env.get("GRAPEVINE_MODE") == "local":
+            keep_owner_only(env)
+        if env.get("GRAPEVINE_MODE") == "local" and env.get("GRAPEVINE_BACKEND") == "matrix":
+            from .matrix_service import wait_for_matrix
+
+            if not asyncio.run(wait_for_matrix(env)):
+                raise SystemExit("the matrix service did not come up; is it enabled?")
         asyncio.run(run_service(Config.from_env()))
     elif args.command == "matrix-serve":
         import os
 
         from .matrix_service import serve
 
+        keep_owner_only(dict(os.environ))
         raise SystemExit(asyncio.run(serve(dict(os.environ))))
     elif args.command == "project":
         bindings: tuple[AgentBinding, ...] = ()
