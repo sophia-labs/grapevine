@@ -53,6 +53,8 @@ class Config:
     # reached as an application service (``matrix`` holds its settings).
     backend: str = "zulip"
     matrix: MatrixSettings | None = None
+    # How long an Agent's turn waits for Sophia Compute (the engine answers 502/503 meanwhile).
+    compute_wait_seconds: float = 120.0
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -135,6 +137,7 @@ class Config:
             all_public_streams=_boolean(values.get("GRAPEVINE_ALL_PUBLIC_STREAMS"), default=False),
             narrow=tuple(narrow),
             backfill_limit=backfill_limit,
+            compute_wait_seconds=_compute_wait(values),
             publish_enabled=publish,
             gateway_base_url=gateway,
             gateway_service_token=service_token,
@@ -314,6 +317,13 @@ def matrix_settings_file(values: Mapping[str, str]) -> str:
     return values.get("GRAPEVINE_MATRIX_SETTINGS_FILE") or (
         str(Path(data_dir).parent / "matrix" / "grapevine.env") if data_dir else ""
     )
+
+
+def _compute_wait(values: Mapping[str, str]) -> float:
+    wait = float(values.get("GRAPEVINE_COMPUTE_WAIT_SECONDS", "120"))
+    if not 0 <= wait <= 3600:
+        raise ValueError("GRAPEVINE_COMPUTE_WAIT_SECONDS must be between 0 and 3600")
+    return wait
 
 
 def _required(values: dict[str, str] | os._Environ[str], name: str) -> str:

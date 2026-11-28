@@ -109,3 +109,29 @@ def test_local_chat_with_a_standin_operation_where_no_compute_is_available():
     assert "services/grapevine.env" not in seen["on_disk"], "no minted token in the home"
     assert seen["reply"]["content"]["body"] == load("operation_standin").STANDIN_TEXT
     assert "operation route answered 503" in (seen["engine_operation_answer"] or "")
+
+
+# Sophia Compute's own scripted model: it calls done() with this summary; no key, no network.
+MOCK_MODEL = "mock:done"
+MOCK_OUTPUT = "Mock sandbox validation completed."
+
+
+@binaries
+@compute
+def test_local_chat_with_the_model_backed_reply_on_a_mock_model():
+    """The model-backed grapevine.respond: the reply is the model's output (Compute's mock, which
+    the program workflow could not have produced), from the Agent's own user, in the thread;
+    and the two refusals a first-time user meets are said plainly."""
+    seen = run(compute=Path(COMPUTE), agent_model=MOCK_MODEL)
+    check_common(seen, ("matrix", "grapevine", "choreograph"))
+    assert seen["reply"]["content"]["body"] == MOCK_OUTPUT
+    assert not seen["reply"]["content"]["body"].startswith(REPLY_PREFIX)
+    assert seen["setup_agent"]["reply"] == "agent"
+    # No key at set-up: the program reply stays, and the owner is told where the key goes.
+    assert seen["setup_without_key"]["reply"] == "program"
+    assert "gardend chat key set" in seen["setup_without_key"]["said"]
+    # No key at turn time, and Compute not running: the Agent says so in the thread.
+    assert "gardend chat key set" in seen["without_key"]
+    assert "gardend service enable choreograph" in seen["without_compute"]
+    assert "Traceback" not in seen["without_key"] + seen["without_compute"]
+    assert seen["during_compute_restart"]["reply"] == MOCK_OUTPUT

@@ -39,6 +39,8 @@ from typing import Any
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
+# A model id Compute does not know as a mock: it needs a key, which the run never sets.
+NEEDS_A_KEY = "example/needs-a-key"
 AGENT_LOCALPART = "_grapevine_sophia"
 
 
@@ -167,13 +169,19 @@ def run(
     *,
     compute: Path | None = None,
     engine_token_override: bool = False,
+    agent_model: str | None = None,
 ) -> dict[str, Any]:
     """The whole run; returns what it saw. Raises RunError on the first thing that fails.
 
     ``compute``: a release archive's ``services/choreograph``; the Agent's reply is then the
     published workflow's, through the engine's operation route. Without it, the stand-in.
     ``engine_token_override``: Grapevine uses a minted ``session-all`` token for the one graph
-    through ``GRAPEVINE_ENGINE_TOKEN`` (the documented test override) instead of its grant."""
+    through ``GRAPEVINE_ENGINE_TOKEN`` (the documented test override) instead of its grant.
+    ``agent_model``: with Compute, the model-backed reply is published with this model id (a
+    mock one: no key, no network), after the run has shown the two refusals a first-time user
+    meets: no model key, and Compute not running."""
+    if agent_model and compute is None:
+        raise RunError("the model-backed reply needs Sophia Compute (--compute)")
     seen: dict[str, Any] = {"pids": {}, "compute": compute is not None}
     home = workdir / "home"
     services = workdir / "services"
@@ -257,22 +265,53 @@ def run(
 
         # The owner's set-up: the graph and Grapevine's Operation (a program workflow), run
         # twice to show it converges.
-        for attempt in ("first", "again"):
+        def setup(*extra: str) -> tuple[dict[str, Any], str]:
             done = subprocess.run(
-                [sys.executable, "-m", "grapevine.cli", "local-setup", "--profile", str(home)],
+                [
+                    sys.executable,
+                    "-m",
+                    "grapevine.cli",
+                    "local-setup",
+                    "--profile",
+                    str(home),
+                    "--gardend",
+                    str(gardend),
+                    *extra,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=120,
+                env={**os.environ, "HOME": str(workdir)},
             )
             if done.returncode != 0:
                 raise RunError(f"grapevine local-setup: {done.stderr.strip()[-800:]}")
-            report = json.loads(done.stdout)
+            return json.loads(done.stdout), done.stderr.strip()
+
+        for attempt in ("first", "again"):
+            report, _ = setup()
             seen[f"setup_{attempt}"] = report
             say(
                 f"4. grapevine local-setup ({attempt}): graph created {report['graph_created']}, "
                 f"source written {report['source_written']}, workflow written "
                 f"{report['workflow_written']}, ingest +{report['ingest'].get('rdfInsert')} "
                 f"-{report['ingest'].get('rdfDelete')}, digest {report['digest'][:12]}"
+            )
+        if agent_model:
+            # Refusal 1, at set-up: a model-backed reply with no model key set.
+            report, said = setup("--model", NEEDS_A_KEY)
+            seen["setup_without_key"] = {"reply": report["reply"], "said": said}
+            say(
+                f"   local-setup --model, no key set: publishes the {report['reply']} reply; "
+                f"it said: {said}"
+            )
+            cli(
+                "service",
+                "env",
+                "set",
+                "GRAPEVINE_COMPUTE_WAIT_SECONDS",
+                "--service",
+                "grapevine",
+                stdin="4\n",
             )
         if engine_token_override:
             minted = json.loads(
@@ -326,7 +365,8 @@ def run(
             lambda: (status("matrix").get("health") or {}).get("ok"),
             within=120,
         )
-        if compute is not None:
+
+        def enable_compute() -> None:
             cli("service", "enable", "choreograph")
             health = until(
                 "Sophia Compute healthy",
@@ -334,6 +374,9 @@ def run(
                 within=120,
             )
             say(f"   enabled choreograph (Sophia Compute): healthy {health}")
+
+        if compute is not None and not agent_model:
+            enable_compute()
 
         if not engine_token_override:
             # Without the owner's consent Grapevine says what to run and does not start.
@@ -359,7 +402,11 @@ def run(
         until("provisioning", lambda: (matrix_dir / "provisioned.json").exists(), within=120)
         running = until(
             "both services running",
-            lambda: all(status(s).get("state") == "running" for s in ids),
+            lambda: all(
+                status(s).get("state") == "running"
+                for s in ids
+                if not (agent_model and s == "choreograph")
+            ),
             within=120,
         )
         assert running
@@ -450,6 +497,40 @@ def run(
             except RunError as error:
                 refused = logs_say("was refused")
                 raise RunError(f"{error}; Grapevine said: {refused}", refused=refused) from None
+
+        def grapevine_ready() -> None:
+            until(
+                "Grapevine ready",
+                lambda: (lambda r: r[0] == 200 and (r[1] or {}).get("ready"))(
+                    http("GET", f"{url}/services/grapevine/healthz", token=key)
+                ),
+                within=120,
+            )
+
+        if agent_model:
+            # Refusal 2, at turn time: Sophia Compute not running.
+            _, note = ask("Sophia, are you there? (Compute is off)", "ask-no-compute")
+            seen["without_compute"] = note["content"]["body"]
+            say(f"   Compute off: the Agent said in the thread: {seen['without_compute']!r}")
+            cli(
+                "service",
+                "env",
+                "set",
+                "GRAPEVINE_COMPUTE_WAIT_SECONDS",
+                "--service",
+                "grapevine",
+                stdin="120\n",
+            )
+            enable_compute()
+            grapevine_ready()
+            # Refusal 1, at turn time: the model-backed reply published, but no key set.
+            setup("--model", NEEDS_A_KEY, "--no-key-check")
+            _, note = ask("Sophia, are you there? (no key)", "ask-no-key")
+            seen["without_key"] = note["content"]["body"]
+            say(f"   no model key: the Agent said in the thread: {seen['without_key']!r}")
+            report, _ = setup("--model", agent_model)
+            seen["setup_agent"] = report
+            say(f"   local-setup --model {agent_model}: publishes the {report['reply']} reply")
 
         asked, answer = ask("Sophia, is the fence holding?", "ask-1")
         seen["asked"], seen["reply"] = asked, answer
@@ -598,6 +679,11 @@ def main() -> int:
         action="store_true",
         help="test only: Grapevine uses a minted session-all token instead of its grant",
     )
+    parser.add_argument(
+        "--agent-model",
+        help="with --compute: publish the model-backed reply with this model id (e.g. one of "
+        "Compute's mock models), after showing the no-key and no-Compute refusals",
+    )
     parser.add_argument("--keep", action="store_true", help="keep the throwaway home")
     args = parser.parse_args()
     workdir = Path(tempfile.mkdtemp(prefix="gv-chat-", dir="/tmp"))
@@ -608,6 +694,7 @@ def main() -> int:
             workdir,
             compute=args.compute,
             engine_token_override=args.engine_token_override,
+            agent_model=args.agent_model,
         )
     except Exception as error:
         print(f"FAILED: {error!r}; the run's folder is kept: {workdir}")

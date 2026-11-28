@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
@@ -229,3 +230,35 @@ def test_the_program_workflow_is_what_the_binding_pins():
     assert binding["bindsOperation"].endswith(":projection:api:operation:grapevine.respond")
     assert 'controller: "program", modelUse: "none"' in WORKFLOW_SOURCE
     assert "not a model" in WORKFLOW_SOURCE
+
+
+def test_the_model_backed_reply_names_only_a_model_and_keeps_its_face_in_step():
+    from grapevine.local_setup import SetupError, agent_reply, digest, ingest_records
+
+    reply = agent_reply("mock:done")
+    assert '"mock:done"' in reply.source and "API_KEY" in reply.source
+    assert "key" not in json.dumps(reply.execution).lower()
+    _, binding = ingest_records("grapevine", digest(reply.source), reply)
+    assert binding["controller"] == "composite" and binding["modelUse"] == "agentic"
+    assert binding["capability"] == ["choreograph.agent", "garden.graph"]
+    assert 'capabilities: ["choreograph.agent", "garden.graph"]' in reply.source
+    for bad in ('a"b', "a\nb", "a\\b", ""):
+        with pytest.raises(SetupError):
+            agent_reply(bad)
+
+
+@pytest.mark.parametrize(
+    "status,code,says",
+    [
+        (503, "service_unavailable", "gardend service enable choreograph"),
+        (502, "invocation_transport_failed", "gardend service enable choreograph"),
+        (500, "workflow_failed", "gardend chat key set"),
+        (404, "operation_not_found", "grapevine local-setup"),
+        (409, "something_else", "something_else"),
+    ],
+)
+def test_a_refused_turn_is_said_plainly_in_the_thread(status, code, says):
+    from grapevine.service import refusal_note
+
+    note = refusal_note(GardenError("POST ... returned HTTP", status=status, code=code))
+    assert says in note and "Traceback" not in note and "POST" not in note

@@ -23,6 +23,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,6 +69,105 @@ return {
 REPLY_PREFIX = "This is a program answering, not a model"
 
 
+AGENT_SOURCE = """export const meta = {
+\tname: "grapevine.respond",
+\tdescription: "Grapevine's answer to a mention, from an Agent with a model (the owner's key).",
+\tphases: [{ title: "reply" }],
+\texecution: {
+\t\tschema: "choreograph.execution-binding.v1",
+\t\tcontroller: "composite", modelUse: "agentic", isolation: "sandbox",
+\t\teffects: "capability-bound", reproducibility: "nondeterministic",
+\t\tcapabilities: ["choreograph.agent", "garden.graph"],
+\t\tauthority: { minimumRole: "editor", dangerousOps: false }, mayInvokeChildren: false,
+\t},
+\tinputs: { type: "object", required: ["trigger", "replyPolicy"] },
+}
+phase("reply")
+const trigger = args.trigger
+const policy = args.replyPolicy
+const limit = policy.maxReplyChars || 10000
+let heard
+try {
+\theard = await agent(
+\t\t"Someone mentioned you in the chat room " + policy.targetId + ". Their message is the "
+\t\t\t+ "source event " + trigger.eventId + " (message " + policy.replyToMessageId + "); read "
+\t\t\t+ "it in this graph's Grapevine testimony, then answer them briefly, with the answer only.",
+\t\t{ label: "agent", provider: "openrouter", model: __MODEL__, toolMode: "dynamic",
+\t\t\tgraphAccess: "read" },
+\t)
+} catch (error) {
+\theard = { status: "error", output: String((error && error.message) || error) }
+}
+const said = String((heard && heard.output) || "")
+const failed = !heard || heard.status === "error" || heard.ok === false
+// The first thing a person meets without a key: say what is needed and where it goes.
+const text = /API_KEY is required/.test(said)
+\t? "I need a model key to answer. The owner sets one with `gardend chat key set`; it stays "
+\t\t+ "with Sophia Compute, never in the graph or with Grapevine."
+\t: failed ? "I could not answer this time." : said
+return {
+\tresponse: {
+\t\tschema: "sophia.grapevine.agent-reply.v1",
+\t\teventId: trigger.eventId,
+\t\tagentRef: trigger.agentRef,
+\t\tdisposition: "responded",
+\t\ttargetId: policy.targetId,
+\t\treplyToMessageId: policy.replyToMessageId,
+\t\ttext: text.slice(0, limit),
+\t},
+}
+"""
+
+
+@dataclass(frozen=True)
+class Reply:
+    """Which ``grapevine.respond`` the owner publishes: its source and its execution face."""
+
+    kind: str  # "program" or "agent"
+    source: str
+    execution: dict[str, Any]
+    summary: str
+
+
+def program_reply() -> Reply:
+    return Reply(
+        "program",
+        WORKFLOW_SOURCE,
+        {
+            "executor": "dumb",
+            "controller": "program",
+            "modelUse": "none",
+            "isolation": "sandbox",
+            "effects": "pure",
+            "reproducibility": "pure",
+            "runtimeKind": "node",
+        },
+        "Answer a Grapevine mention (a program; no model)",
+    )
+
+
+def agent_reply(model: str) -> Reply:
+    """The model-backed reply. The model is the owner's choice and the key is Sophia Compute's
+    (``gardend chat key set``, or ``gardend service env set ... --service choreograph``): the
+    workflow names only the model id; no key is ever in the graph or with Grapevine."""
+    if not model or any(c in model for c in '"\\\n'):
+        raise SetupError("the model must be a model id (no quotes or new lines)")
+    return Reply(
+        "agent",
+        AGENT_SOURCE.replace("__MODEL__", json.dumps(model)),
+        {
+            "executor": "gated",
+            "controller": "composite",
+            "modelUse": "agentic",
+            "isolation": "sandbox",
+            "effects": "capability-bound",
+            "reproducibility": "nondeterministic",
+            "capability": ["choreograph.agent", "garden.graph"],
+        },
+        "Answer a Grapevine mention (an Agent with the owner's model)",
+    )
+
+
 def digest(source: str = WORKFLOW_SOURCE) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
@@ -75,7 +176,10 @@ def workflow_uri(graph: str) -> str:
     return f"urn:sophia:wf:{graph}:{WORKFLOW_NAME}"
 
 
-def ingest_records(graph: str, source_digest: str) -> list[dict[str, Any]]:
+def ingest_records(
+    graph: str, source_digest: str, reply: Reply | None = None
+) -> list[dict[str, Any]]:
+    reply = reply or program_reply()
     operation = f"urn:mnemosyne:local:graph:{graph}:projection:api:operation:{OPERATION_ID}"
     return [
         {
@@ -84,7 +188,7 @@ def ingest_records(graph: str, source_digest: str) -> list[dict[str, Any]]:
             "operationId": OPERATION_ID,
             "method": "POST",
             "path": "/grapevine/respond",
-            "summary": "Answer a Grapevine mention (a program; no model)",
+            "summary": reply.summary,
         },
         {
             "kind": "WorkflowBinding",
@@ -94,13 +198,7 @@ def ingest_records(graph: str, source_digest: str) -> list[dict[str, Any]]:
             "bindsWorkflow": workflow_uri(graph),
             "workflowName": WORKFLOW_NAME,
             "definitionDigest": source_digest,
-            "executor": "dumb",
-            "controller": "program",
-            "modelUse": "none",
-            "isolation": "sandbox",
-            "effects": "pure",
-            "reproducibility": "pure",
-            "runtimeKind": "node",
+            **reply.execution,
             "minimumRole": "editor",
             "dangerousOps": False,
             "mayInvokeChildren": False,
@@ -120,6 +218,7 @@ class SetupReport:
     workflow_written: bool
     ingest: dict[str, Any]
     digest: str
+    reply: str = "program"
 
 
 class _Engine:
@@ -162,7 +261,12 @@ class _Engine:
 
 
 async def local_setup(
-    engine_url: str, owner_key: str, graph: str = "grapevine", *, title: str = "Grapevine"
+    engine_url: str,
+    owner_key: str,
+    graph: str = "grapevine",
+    *,
+    title: str = "Grapevine",
+    reply: Reply | None = None,
 ) -> SetupReport:
     """Everything the owner sets up for Grapevine in a local graph; safe to run again."""
     timeout = aiohttp.ClientTimeout(total=120)
@@ -183,7 +287,9 @@ async def local_setup(
         else:
             raise SetupError(f"the graph {graph} did not become active")
 
-        source_digest = digest()
+        reply = reply or program_reply()
+        source = reply.source
+        source_digest = digest(source)
         try:
             held = await engine.tool(
                 "get_block",
@@ -197,7 +303,7 @@ async def local_setup(
             current = held.get("block", {}).get("text")
         except SetupError:
             current = None
-        source_written = current != WORKFLOW_SOURCE
+        source_written = current != source
         if source_written:
             await engine.tool(
                 "write_document",
@@ -211,7 +317,7 @@ async def local_setup(
                             {
                                 "type": "codeBlock",
                                 "attrs": {"data-block-id": BLOCK_ID, "language": "javascript"},
-                                "content": [{"type": "text", "text": WORKFLOW_SOURCE}],
+                                "content": [{"type": "text", "text": source}],
                             }
                         ],
                     },
@@ -226,7 +332,7 @@ async def local_setup(
                     "format": "text",
                 },
             )
-            if back.get("block", {}).get("text") != WORKFLOW_SOURCE:
+            if back.get("block", {}).get("text") != source:
                 raise SetupError("the workflow source did not read back byte for byte")
 
         user_rdf = f"urn:mnemosyne:local:graph:{graph}:user:rdf"
@@ -260,7 +366,10 @@ async def local_setup(
             f"/emporium/ingest/{graph}",
             {
                 "vocab": "workflow",
-                "payload": {"kind": "generic", "records": ingest_records(graph, source_digest)},
+                "payload": {
+                    "kind": "generic",
+                    "records": ingest_records(graph, source_digest, reply),
+                },
             },
         )
         return SetupReport(
@@ -270,6 +379,7 @@ async def local_setup(
             workflow_written=workflow_written,
             ingest=(ingest or {}).get("summary", ingest or {}),
             digest=source_digest,
+            reply=reply.kind,
         )
 
 
@@ -283,12 +393,65 @@ def engine_from_profile(profile: Path) -> tuple[str, str]:
     return str(url), str(key)
 
 
+MODEL_KEY_NAMES = ("OPENROUTER_API_KEY",)
+
+
+def model_key_configured(gardend: str, profile: Path) -> bool | None:
+    """Whether Sophia Compute has a model key, by name only (``gardend service env list``
+    shows names, never values). None when gardend cannot be asked."""
+    try:
+        listed = subprocess.run(
+            [
+                gardend,
+                "service",
+                "env",
+                "list",
+                "--service",
+                "choreograph",
+                "--profile",
+                str(profile),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    return any(name in listed.stdout for name in MODEL_KEY_NAMES)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="grapevine local-setup", description=__doc__)
     parser.add_argument("--profile", type=Path, required=True, help="the Sophia profile folder")
     parser.add_argument("--graph", default="grapevine")
+    parser.add_argument(
+        "--model",
+        help="publish the model-backed reply with this model id (the owner's key stays with "
+        "Sophia Compute); without it, the program reply (no model)",
+    )
+    parser.add_argument("--gardend", default="gardend", help="to check that a model key is set")
+    parser.add_argument(
+        "--no-key-check",
+        action="store_true",
+        help="publish the model-backed reply even if no model key is set (for tests)",
+    )
     args = parser.parse_args(argv)
     url, key = engine_from_profile(args.profile)
-    report = asyncio.run(local_setup(url, key, args.graph))
-    print(json.dumps(report.__dict__, indent=2))
+    reply = agent_reply(args.model) if args.model else program_reply()
+    key_needed = False
+    if args.model and not args.model.startswith("mock:") and not args.no_key_check:
+        if model_key_configured(args.gardend, args.profile) is False:
+            key_needed = True
+            reply = program_reply()
+            print(
+                "A model key is needed for the model-backed reply, and Sophia Compute has none. "
+                "Set yours with `gardend chat key set` (it stays with Sophia Compute, never in "
+                "the graph or with Grapevine), then run this again with --model. Until then "
+                "the program reply (no model) answers.",
+                file=sys.stderr,
+            )
+    report = asyncio.run(local_setup(url, key, args.graph, reply=reply))
+    print(json.dumps({**report.__dict__, "model_key_needed": key_needed}, indent=2))
     return 0

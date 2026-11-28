@@ -59,6 +59,28 @@ class HealthState:
         }
 
 
+def refusal_note(error: GardenError) -> str | None:
+    """What the Agent's user says in the thread when its turn could not run: what happened and
+    what the owner can do, never a stack trace."""
+    if error.status in {502, 503}:
+        return (
+            "I can't answer right now: Sophia Compute, which runs my replies, is not running. "
+            "The owner can start it with `gardend service enable choreograph`."
+        )
+    if error.code == "workflow_failed":
+        return (
+            "I couldn't answer: my reply workflow failed in Sophia Compute. If no model key is "
+            "set yet, the owner sets one with `gardend chat key set` (it stays with Sophia "
+            "Compute); Sophia Compute's log says more."
+        )
+    if error.code == "operation_not_found":
+        return (
+            "I can't answer yet: my reply is not set up in this graph. The owner runs "
+            "`grapevine local-setup`."
+        )
+    return f"I couldn't answer this time (the engine said {error.code or error.status})."
+
+
 class GrapevineService:
     def __init__(self, config: Config, backend: ConversationBackend | None = None) -> None:
         self.config = config
@@ -91,6 +113,7 @@ class GrapevineService:
             on_behalf_of=self.config.on_behalf_of if self.config.mode == "hosted" else None,
             owner_principal=owner,
             graph_id=self.config.graph_id,
+            compute_wait_seconds=self.config.compute_wait_seconds,
         )
 
     async def run(self, stop: asyncio.Event | None = None) -> None:
@@ -186,14 +209,21 @@ class GrapevineService:
                 try:
                     result = await self.garden.invoke_operation(binding.operation_id, request)
                 except GardenError as error:
-                    # No reply was planned or sent; the turn stays offered (not replayed blind).
-                    # One refused turn must not stop the conversation, so say it and go on.
+                    # No reply was planned; the turn stays offered (never replayed blind). The
+                    # person who asked is told, plainly and in the thread, and the
+                    # conversation goes on.
                     log.error(
                         "the Agent's turn for %s was refused: %s (%s)",
                         event.event_id,
                         error,
                         error.code or "no code",
                     )
+                    note = refusal_note(error)
+                    if note and self.config.mode == "local":
+                        try:
+                            await self.backend.send_reply(target, binding, note, event)
+                        except Exception as failed:  # noqa: BLE001 (the note is best effort)
+                            log.error("could not tell the room the turn failed: %s", failed)
                     continue
                 plan = AgentReplyPlan.from_operation_result(
                     result,
