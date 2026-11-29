@@ -152,3 +152,36 @@ def test_stop_ends_the_running_turn_and_repeats_trip():
 def test_nearly_the_same_ignores_mentions_case_and_punctuation():
     assert nearly_the_same("@_grapevine_b:sophia.localhost your turn!", "Your turn")
     assert not nearly_the_same("your turn ($abc)", "your turn ($xyz123)")
+
+
+def test_the_breakers_count_commands_answered_not_messages_said():
+    """Session turns: two messages of one command are one turn; a command answered with nothing
+    said (no_reply) is a turn too."""
+    from dataclasses import replace
+
+    from grapevine.conduct import by_command
+
+    history = [
+        person(at=0),
+        replace(agent(A, 1, f"{B} first part"), command_id="c1"),
+        replace(agent(A, 2, "second part"), command_id="c1"),
+        replace(agent(B, 3, f"{A} back to you"), command_id="c2"),
+    ]
+    silent = [replace(agent(A, 4, ""), event_id="command:c3", command_id="c3")]
+    counted = by_command(history, silent)
+    assert [m.sender for m in counted if m.is_agent] == [A, B, A]
+    assert counted[1].event_id == "$a1" and counted[1].at_ms == 2 and B in counted[1].text
+    seen = counts(counted, B)
+    assert seen.agent_turns_in_thread == 3 and seen.pair_volleys == 4
+    # Counted by message, the same thread would have been four Agent turns.
+    assert counts(history + silent, B).agent_turns_in_thread == 4
+
+
+def test_the_token_budget_trips_once_spent():
+    from grapevine.conduct import token_trip
+
+    rules = strictest(Conduct(thread_token_budget=60))
+    assert token_trip(rules, 59) is None
+    trip = token_trip(rules, 60)
+    assert trip.rule == "threadTokenBudget" and trip.limit == 60 and trip.count == 60
+    assert "budget of 60 tokens" in trip.line

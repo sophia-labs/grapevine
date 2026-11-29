@@ -19,9 +19,11 @@ from .conduct import (
     Trip,
     after_turn,
     before_turn,
+    by_command,
     conduct_from_pairs,
     stop_trip,
     strictest,
+    token_trip,
     trip_active,
 )
 from .events import SourceEvent
@@ -100,9 +102,35 @@ class ConductGate:
         return budget
 
     def _history(self, event: SourceEvent) -> tuple[list[Message], Message | None]:
+        """The thread as the breakers count it: one Agent turn per command answered (session
+        turns), whatever it said; a message per turn on the Operation path, which is one."""
         history = self.backend.thread_messages(self.ledger.events(), event)
+        silent: list[Message] = []
+        thread = _thread_key(event)
+        if thread is not None and hasattr(self.ledger, "session_commands"):
+            for command in self.ledger.session_commands(states=("completed",), thread_key=thread):
+                if command.get("said_ref"):
+                    continue
+                silent.append(
+                    Message(
+                        event_id=f"command:{command['command_id']}",
+                        sender=command["agent_user"],
+                        at_ms=int(command["updated_at_ms"]),
+                        text="",
+                        is_agent=True,
+                        is_notice=False,
+                        command_id=command["command_id"],
+                    )
+                )
+        history = by_command(history, silent)
         trigger = next((m for m in history if m.event_id == _event_id(event)), None)
         return history, trigger
+
+    def _spent(self, event: SourceEvent, history: list[Message]) -> int:
+        thread = _thread_key(event)
+        if thread is None or not hasattr(self.ledger, "thread_tokens"):
+            return 0
+        return int(self.ledger.thread_tokens(thread))
 
     def _key(self, target: MessageTarget) -> str:
         return f"conduct_trips:{target.channel}:{target.topic}"
@@ -121,6 +149,9 @@ class ConductGate:
         rules = await self.rules(target, binding.agent_ref)
         tripped = trip_active(self._trips(target), upto)
         trip = before_turn(rules, upto, trigger, responder, tripped=tripped)
+        if trip is None:
+            spent = await asyncio.to_thread(self._spent, event, history)
+            trip = token_trip(rules, spent)
         if trip is not None:
             if trip.line:
                 await self.trip(trip, event, target, upto, responder)
@@ -154,10 +185,18 @@ class ConductGate:
         history, message = await asyncio.to_thread(self._history, event)
         if message is None or not message.is_stop:
             return False
-        if not any(m.is_agent for m in history):
+        running = await asyncio.to_thread(self._running, event)
+        if not running and not any(m.is_agent for m in history):
             return False
         await self.trip(stop_trip(), event, target, history, None)
         return True
+
+    def _running(self, event: SourceEvent) -> bool:
+        """Whether a session turn of this thread is under way (sent, not yet answered)."""
+        thread = _thread_key(event)
+        if thread is None or not hasattr(self.ledger, "session_commands"):
+            return False
+        return bool(self.ledger.session_commands(states=("sent",), thread_key=thread))
 
     async def hold(self, event: SourceEvent, target: MessageTarget) -> None:
         """An Agent asked for a person (``needs_person``): the thread waits for one, as after a
@@ -243,3 +282,17 @@ class ConductGate:
 def _event_id(event: SourceEvent) -> str:
     raw = event.payload.get("event")
     return str(raw.get("event_id")) if isinstance(raw, dict) else event.event_id
+
+
+def _thread_key(event: SourceEvent) -> str | None:
+    """The session thread key of a Matrix event (``<room id>/<thread root>``), or None."""
+    raw = event.payload.get("event")
+    if not isinstance(raw, dict) or not raw.get("room_id"):
+        return None
+    relation = (
+        raw.get("content", {}).get("m.relates_to") if isinstance(raw.get("content"), dict) else None
+    )
+    root = raw.get("event_id")
+    if isinstance(relation, dict) and relation.get("rel_type") == "m.thread":
+        root = relation.get("event_id") or root
+    return f"{raw['room_id']}/{root}"

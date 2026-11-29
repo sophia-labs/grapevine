@@ -519,7 +519,9 @@ class SessionTurns:
 
     async def _say_line(self, target, binding, event, line: str, key: str) -> str | None:
         try:
-            return await self.backend.send_reply(target, binding, line, event, txn_key=key)
+            return await self.backend.send_reply(
+                target, binding, line, event, txn_key=key, notice="turn-failed"
+            )
         except Exception as failed:  # noqa: BLE001 (the line is best effort)
             log.error("could not tell the room the turn failed: %s", failed)
             return None

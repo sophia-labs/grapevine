@@ -369,11 +369,14 @@ class MatrixBackend:
         txn_key: str | None = None,
         mention: tuple[str, ...] = (),
         command_id: str | None = None,
+        notice: str | None = None,
     ) -> str:
         """The Agent's message in the thread. ``txn_key``: what makes a retried send the same
         send (default: the event and the Agent); ``mention``: users to mention besides those
         the text names; ``command_id``: the session command this message answers, marked on it
-        so conduct counts the command, not the messages."""
+        so conduct counts the command, not the messages; ``notice``: a line about the turn
+        (it failed), said by the Agent's user but marked as a notice, so it is never a turn and
+        never triggers one."""
         agent_id = self.client.user_id(binding.localpart)
         # An Agent never mentions the whole room; the users it names in its text are mentioned
         # (so another Agent it addresses is addressed), never itself.
@@ -398,6 +401,8 @@ class MatrixBackend:
         }
         if command_id is not None:
             content[COMMAND_KEY] = command_id
+        if notice is not None:
+            content[NOTICE_KEY] = notice
         # The same reply to the same event is the same transaction: a retried send is idempotent.
         key = txn_key if txn_key is not None else f"{event.event_id}\0{binding.localpart}"
         txn_id = "gv-" + sha256_bytes(key.encode())[:40]

@@ -341,6 +341,55 @@ def after_turn(
     return None
 
 
+def token_trip(rules: Conduct, spent: int) -> Trip | None:
+    """``threadTokenBudget``: the tokens the thread's turns have used (each session turn's usage,
+    summed in the ledger) against the budget; checked before every turn, whoever asked."""
+    limit = rules.thread_token_budget
+    if limit is None or spent < limit:
+        return None
+    return Trip(
+        "threadTokenBudget",
+        limit,
+        spent,
+        f"I have stopped: this thread has used its budget of {limit} tokens. "
+        "Start a new thread to go on.",
+    )
+
+
+def by_command(history: Sequence[Message], silent: Sequence[Message] = ()) -> list[Message]:
+    """The thread as the breakers count it: one Agent turn per session command answered. The
+    messages one command said are one turn (its first message's id, its last's time, all their
+    text and mentions); ``silent`` are the commands answered without a word (``no_reply``)."""
+    grouped: dict[str, list[Message]] = {}
+    order: list[Message | str] = []
+    for message in history:
+        if message.command_id is None or not message.is_agent:
+            order.append(message)
+            continue
+        if message.command_id not in grouped:
+            grouped[message.command_id] = []
+            order.append(message.command_id)
+        grouped[message.command_id].append(message)
+    collapsed: list[Message] = []
+    for item in order:
+        if isinstance(item, Message):
+            collapsed.append(item)
+            continue
+        parts = grouped[item]
+        collapsed.append(
+            dataclasses.replace(
+                parts[0],
+                at_ms=parts[-1].at_ms,
+                text="\n".join(p.text for p in parts),
+                mentions=frozenset().union(*(p.mentions for p in parts)),
+            )
+        )
+    known = {m.command_id for m in collapsed if m.command_id}
+    collapsed.extend(m for m in silent if m.command_id not in known)
+    collapsed.sort(key=lambda m: (m.at_ms, m.event_id))
+    return collapsed
+
+
 def stop_trip() -> Trip:
     return Trip("stop", None, 1, "Stopped, as asked. Reply here to continue.")
 
