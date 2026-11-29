@@ -88,6 +88,17 @@ class ConductGate:
             conduct_from_pairs(pairs.get(agent_ref, [])),
         )
 
+    async def session_budget(self, target: MessageTarget, agent_ref: str) -> dict[str, int]:
+        """The thread's budget for a new session, from the rules: ``maxAgentTurnsPerThread`` as
+        turns, ``threadTokenBudget`` as tokens (Sophia Compute caps it by the Agent's own)."""
+        rules = await self.rules(target, agent_ref)
+        budget: dict[str, int] = {}
+        if rules.max_agent_turns_per_thread and rules.max_agent_turns_per_thread >= 1:
+            budget["turns"] = int(rules.max_agent_turns_per_thread)
+        if rules.thread_token_budget and rules.thread_token_budget >= 1:
+            budget["tokens"] = int(rules.thread_token_budget)
+        return budget
+
     def _history(self, event: SourceEvent) -> tuple[list[Message], Message | None]:
         history = self.backend.thread_messages(self.ledger.events(), event)
         trigger = next((m for m in history if m.event_id == _event_id(event)), None)
@@ -137,14 +148,38 @@ class ConductGate:
             await self.trip(trip, event, target, history, responder)
         return False
 
-    async def on_message(self, event: SourceEvent, target: MessageTarget) -> None:
-        """A person's "stop" in a thread with Agents in it trips its breaker at once."""
+    async def on_message(self, event: SourceEvent, target: MessageTarget) -> bool:
+        """A person's "stop" in a thread with Agents in it trips its breaker at once. True when
+        it did (the caller then cancels the thread's running session turns)."""
         history, message = await asyncio.to_thread(self._history, event)
         if message is None or not message.is_stop:
-            return
+            return False
         if not any(m.is_agent for m in history):
-            return
+            return False
         await self.trip(stop_trip(), event, target, history, None)
+        return True
+
+    async def hold(self, event: SourceEvent, target: MessageTarget) -> None:
+        """An Agent asked for a person (``needs_person``): the thread waits for one, as after a
+        trip, and nothing more is said (the Agent's own message said it)."""
+        trips = self._trips(target)
+        key = sha256_bytes(f"{target.channel}\0{target.topic}\0{_event_id(event)}\0hold".encode())
+        if any(t.get("key") == key for t in trips):
+            return
+        now = int(time.time() * 1000)
+        trips.append(
+            {
+                "key": key,
+                "rule": "needsPerson",
+                "limit": None,
+                "count": 0,
+                "at_ms": now,
+                "recorded_at_ms": now,
+                "event_id": _event_id(event),
+                "agents": [],
+            }
+        )
+        await asyncio.to_thread(self.ledger.set_state, self._key(target), trips)
 
     async def trip(
         self,

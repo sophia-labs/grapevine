@@ -23,7 +23,7 @@ from aiohttp import web
 
 from .agent_reply import AgentReplyError
 from .canonical import canonical_json, sha256_bytes
-from .conduct import NOTICE_KEY, Message
+from .conduct import COMMAND_KEY, NOTICE_KEY, Message
 from .config import Config
 from .conversation import OnCommit
 from .events import SourceEvent
@@ -316,6 +316,9 @@ class MatrixBackend:
                     is_agent=sender in self.agent_ids,
                     is_notice=sender == self.sender_id or NOTICE_KEY in content,
                     mentions=frozenset(u for u in user_ids if isinstance(u, str)),
+                    command_id=content.get(COMMAND_KEY)
+                    if isinstance(content.get(COMMAND_KEY), str)
+                    else None,
                 )
             )
         found.sort(key=lambda m: (m.at_ms, m.event_id))
@@ -357,8 +360,20 @@ class MatrixBackend:
         return str(_event(event)["event_id"])
 
     async def send_reply(
-        self, target: MessageTarget, binding: Any, text: str, event: SourceEvent
+        self,
+        target: MessageTarget,
+        binding: Any,
+        text: str,
+        event: SourceEvent,
+        *,
+        txn_key: str | None = None,
+        mention: tuple[str, ...] = (),
+        command_id: str | None = None,
     ) -> str:
+        """The Agent's message in the thread. ``txn_key``: what makes a retried send the same
+        send (default: the event and the Agent); ``mention``: users to mention besides those
+        the text names; ``command_id``: the session command this message answers, marked on it
+        so conduct counts the command, not the messages."""
         agent_id = self.client.user_id(binding.localpart)
         # An Agent never mentions the whole room; the users it names in its text are mentioned
         # (so another Agent it addresses is addressed), never itself.
@@ -366,7 +381,7 @@ class MatrixBackend:
         named = sorted(
             {
                 u
-                for u in USER_ID_RE.findall(text)
+                for u in [*USER_ID_RE.findall(text), *mention]
                 if u != agent_id and u.endswith(f":{self.settings.server_name}")
             }
         )
@@ -381,6 +396,9 @@ class MatrixBackend:
                 "m.in_reply_to": {"event_id": self.reply_to(event)},
             },
         }
+        if command_id is not None:
+            content[COMMAND_KEY] = command_id
         # The same reply to the same event is the same transaction: a retried send is idempotent.
-        txn_id = "gv-" + sha256_bytes(f"{event.event_id}\0{binding.localpart}".encode())[:40]
+        key = txn_key if txn_key is not None else f"{event.event_id}\0{binding.localpart}"
+        txn_id = "gv-" + sha256_bytes(key.encode())[:40]
         return await self.client.send(target.channel, txn_id, content, user_id=agent_id)

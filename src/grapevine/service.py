@@ -21,6 +21,13 @@ from .events import SourceEvent
 from .garden import GardenClient, GardenError
 from .ledger import EventLedger
 from .projector import project
+from .session_turns import (
+    Replies,
+    SessionHost,
+    SessionTurns,
+    command_id_for,
+    thread_key_for,
+)
 from .zulip_backend import ZulipBackend
 
 
@@ -45,9 +52,12 @@ class HealthState:
     last_event_id: int | None = None
     last_projection_subject: str | None = None
     last_error_code: str | None = None
+    replies: Replies = field(default_factory=Replies)
 
     def payload(self) -> dict[str, Any]:
         return {
+            "replies": self.replies.mode,
+            "replies_reason": self.replies.reason,
             "ok": self.ready and self.zulip_connected and self.last_error_code is None,
             "ready": self.ready,
             "zulip_connected": self.zulip_connected,
@@ -102,6 +112,10 @@ class GrapevineService:
         )
         self._health_runner: web.AppRunner | None = None
         self.conduct: ConductGate | None = None
+        self.sessions: SessionTurns | None = None
+        # One worker per thread (Matrix): a slow turn in one thread holds up no other.
+        self._threads: dict[str, asyncio.Queue] = {}
+        self._workers: dict[str, asyncio.Task] = {}
         self.api = (
             GrapevineApi(config, self.ledger, on_source_commit=self._publish)
             if config.api_enabled
@@ -134,6 +148,20 @@ class GrapevineService:
                     ledger=self.ledger,
                     graph_id=self.config.graph_id,
                 )
+                # Session turns, when the engine's door serves them for this graph.
+                self.sessions = SessionTurns(
+                    host=SessionHost(
+                        self.config.gateway_base_url,
+                        self.garden.route_prefix,
+                        self.config.gateway_service_token,
+                    ),
+                    backend=self.backend,
+                    ledger=self.ledger,
+                    bindings=self.config.agent_bindings,
+                    targets=self.config.message_targets,
+                    replies=self.health.replies,
+                    conduct=self.conduct,
+                )
         await self.backend.start()
         self.backend.check_bindings(self.config.agent_bindings)
         if self.garden is not None:
@@ -146,11 +174,21 @@ class GrapevineService:
                 minimum_role="viewer" if self.config.mode == "local" else "editor"
             )
             self.health.garden_bound = True
+        if self.sessions is not None:
+            resumed = await self.sessions.resume(self._redispatch)
+            if any(resumed.values()):
+                log.warning("resumed after a restart: %s", resumed)
         self.health.ready = True
         try:
             await self.backend.run(stop, self._on_commit)
         finally:
             self.health.ready = False
+            workers = list(self._workers.values())
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            if self.sessions is not None:
+                await self.sessions.close()
             await self.backend.close()
             if self.garden is not None:
                 await self.garden.close()
@@ -166,7 +204,11 @@ class GrapevineService:
                 except AgentReplyError:
                     continue
                 if event.kind.endswith(".message.upsert"):
-                    await self.conduct.on_message(event, target)
+                    stopped = await self.conduct.on_message(event, target)
+                    if stopped and self.sessions is not None:
+                        await self.sessions.cancel_thread(
+                            thread_key_for(target.channel, target.topic)
+                        )
         if invoke and committed:
             await self._invoke_agents(committed)
 
@@ -188,92 +230,149 @@ class GrapevineService:
             return
         for event in events:
             for binding in self.backend.addressed(event, self.config.agent_bindings):
-                target = self.backend.reply_target(event, self.config.message_targets)
-                if self.conduct is not None and not await self.conduct.before(
-                    event, binding, target
-                ):
-                    continue
-                request = {
-                    "definitionDocumentId": binding.definition_document_id,
-                    "trigger": {
-                        "kind": f"{self.backend.source}.message.mention",
-                        "eventId": event.event_id,
-                        "resource": self.backend.resource(event),
-                        "agentRef": binding.agent_ref,
-                    },
-                    "contextRefs": [event.source_ref],
-                    "sourceCommit": {
-                        "eventId": event.event_id,
-                        "sourceRef": event.source_ref,
-                        "digest": event.digest,
-                    },
-                    "replyPolicy": {
-                        "schema": "sophia.grapevine.reply-policy.v1",
-                        "targetId": target.target_id,
-                        "replyToMessageId": self.backend.reply_to(event),
-                        "maxReplyChars": 10_000,
-                        "replySchemaRef": "https://sophia.dev/grapevine/v1/agent-reply.schema.json",
-                    },
-                }
-                request_sha256 = sha256_bytes(canonical_json(request))
-                receipt, created = await asyncio.to_thread(
-                    self.ledger.begin_agent_turn,
-                    event_id=event.event_id,
-                    agent_ref=binding.agent_ref,
-                    request_sha256=request_sha256,
-                )
-                if not created:
-                    if receipt.state in {"sent", "no_action", "needs_human"}:
-                        continue
-                    raise RuntimeError(
-                        "agent turn has ambiguous prior delivery; refusing blind replay"
-                    )
+                if self.conduct is None:
+                    await self._operation_turn(event, binding)  # Zulip: in order, as before
+                else:
+                    await self._redispatch(event, binding)
+
+    async def _redispatch(self, event: SourceEvent, binding: Any) -> None:
+        """Queue a turn on its thread's worker: turns of one thread in order, threads apart."""
+        target = self.backend.reply_target(event, self.config.message_targets)
+        key = thread_key_for(target.channel, target.topic)
+        await asyncio.to_thread(
+            self.ledger.add_session_command,
+            command_id=command_id_for(event.event_id, binding.agent_ref),
+            event_id=event.event_id,
+            agent_ref=binding.agent_ref,
+            agent_user=self.backend.agent_user(binding),
+            thread_key=key,
+        )
+        queue = self._threads.setdefault(key, asyncio.Queue())
+        queue.put_nowait((event, binding))
+        worker = self._workers.get(key)
+        if worker is None or worker.done():
+            self._workers[key] = asyncio.create_task(self._work(key, queue))
+
+    async def _work(self, key: str, queue: asyncio.Queue) -> None:
+        while not queue.empty():
+            event, binding = queue.get_nowait()
+            try:
+                await self._turn(event, binding)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 (one turn's failure must not end the thread)
+                log.exception("the Agent's turn for %s failed", event.event_id)
+
+    async def _turn(self, event: SourceEvent, binding: Any) -> None:
+        """One turn of a thread with conduct (Matrix): the rules, then a session command when
+        the door serves sessions, else the Operation."""
+        command_id = command_id_for(event.event_id, binding.agent_ref)
+        command = await asyncio.to_thread(self.ledger.session_command, command_id)
+        if command is not None and command["state"] != "pending":
+            return  # decided already (a duplicate delivery, or before a restart)
+        target = self.backend.reply_target(event, self.config.message_targets)
+        assert self.conduct is not None
+        if not await self.conduct.before(event, binding, target):
+            await asyncio.to_thread(self.ledger.update_session_command, command_id, state="refused")
+            return
+        if self.sessions is not None:
+            budget = await self.conduct.session_budget(target, binding.agent_ref)
+            if await self.sessions.submit(event, binding, target, budget):
+                return
+        await asyncio.to_thread(self.ledger.update_session_command, command_id, state="operation")
+        await self._operation_turn(event, binding, decided=True)
+
+    async def _operation_turn(
+        self, event: SourceEvent, binding: Any, *, decided: bool = False
+    ) -> None:
+        """The Agent's turn as a published Operation's run (the path without sessions)."""
+        assert self.garden is not None
+        target = self.backend.reply_target(event, self.config.message_targets)
+        if (
+            not decided
+            and self.conduct is not None
+            and not await self.conduct.before(event, binding, target)
+        ):
+            return
+        request = {
+            "definitionDocumentId": binding.definition_document_id,
+            "trigger": {
+                "kind": f"{self.backend.source}.message.mention",
+                "eventId": event.event_id,
+                "resource": self.backend.resource(event),
+                "agentRef": binding.agent_ref,
+            },
+            "contextRefs": [event.source_ref],
+            "sourceCommit": {
+                "eventId": event.event_id,
+                "sourceRef": event.source_ref,
+                "digest": event.digest,
+            },
+            "replyPolicy": {
+                "schema": "sophia.grapevine.reply-policy.v1",
+                "targetId": target.target_id,
+                "replyToMessageId": self.backend.reply_to(event),
+                "maxReplyChars": 10_000,
+                "replySchemaRef": "https://sophia.dev/grapevine/v1/agent-reply.schema.json",
+            },
+        }
+        request_sha256 = sha256_bytes(canonical_json(request))
+        receipt, created = await asyncio.to_thread(
+            self.ledger.begin_agent_turn,
+            event_id=event.event_id,
+            agent_ref=binding.agent_ref,
+            request_sha256=request_sha256,
+        )
+        if not created:
+            if receipt.state in {"sent", "no_action", "needs_human"}:
+                return
+            raise RuntimeError("agent turn has ambiguous prior delivery; refusing blind replay")
+        try:
+            result = await self.garden.invoke_operation(binding.operation_id, request)
+        except GardenError as error:
+            # No reply was planned; the turn stays offered (never replayed blind). The
+            # person who asked is told, plainly and in the thread, and the
+            # conversation goes on.
+            log.error(
+                "the Agent's turn for %s was refused: %s (%s)",
+                event.event_id,
+                error,
+                error.code or "no code",
+            )
+            note = refusal_note(error)
+            if note and self.config.mode == "local":
                 try:
-                    result = await self.garden.invoke_operation(binding.operation_id, request)
-                except GardenError as error:
-                    # No reply was planned; the turn stays offered (never replayed blind). The
-                    # person who asked is told, plainly and in the thread, and the
-                    # conversation goes on.
-                    log.error(
-                        "the Agent's turn for %s was refused: %s (%s)",
-                        event.event_id,
-                        error,
-                        error.code or "no code",
-                    )
-                    note = refusal_note(error)
-                    if note and self.config.mode == "local":
-                        try:
-                            await self.backend.send_reply(target, binding, note, event)
-                        except Exception as failed:  # noqa: BLE001 (the note is best effort)
-                            log.error("could not tell the room the turn failed: %s", failed)
-                    continue
-                plan = AgentReplyPlan.from_operation_result(
-                    result,
-                    event=event,
-                    binding=binding,
-                    target=target,
-                    reply_to=self.backend.reply_to(event),
-                )
-                await asyncio.to_thread(
-                    self.ledger.record_agent_plan,
-                    event_id=event.event_id,
-                    agent_ref=binding.agent_ref,
-                    plan=plan.as_dict(),
-                )
-                if plan.disposition != "responded":
-                    continue
-                assert plan.text is not None
-                if self.conduct is not None and not await self.conduct.after(
-                    event, binding, target, plan.text
-                ):
-                    continue
-                message_id = await self.backend.send_reply(target, binding, plan.text, event)
-                await asyncio.to_thread(
-                    self.ledger.commit_agent_delivery,
-                    event_id=event.event_id,
-                    agent_ref=binding.agent_ref,
-                    zulip_message_id=message_id,
-                )
+                    await self.backend.send_reply(target, binding, note, event)
+                except Exception as failed:  # noqa: BLE001 (the note is best effort)
+                    log.error("could not tell the room the turn failed: %s", failed)
+            return
+        plan = AgentReplyPlan.from_operation_result(
+            result,
+            event=event,
+            binding=binding,
+            target=target,
+            reply_to=self.backend.reply_to(event),
+        )
+        await asyncio.to_thread(
+            self.ledger.record_agent_plan,
+            event_id=event.event_id,
+            agent_ref=binding.agent_ref,
+            plan=plan.as_dict(),
+        )
+        if plan.disposition != "responded":
+            return
+        assert plan.text is not None
+        if self.conduct is not None and not await self.conduct.after(
+            event, binding, target, plan.text
+        ):
+            return
+        message_id = await self.backend.send_reply(target, binding, plan.text, event)
+        await asyncio.to_thread(
+            self.ledger.commit_agent_delivery,
+            event_id=event.event_id,
+            agent_ref=binding.agent_ref,
+            zulip_message_id=message_id,
+        )
 
     async def _start_health(self) -> None:
         app = web.Application(client_max_size=64 * 1024)

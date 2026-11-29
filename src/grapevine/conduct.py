@@ -24,6 +24,7 @@ ADDRESS_LEVELS = ("never", "in-person-threads", "always")
 ON_TRIP = ("say-and-wait",)
 RESET_BY = ("person",)
 NOTICE_KEY = "org.sophia.grapevine.notice"
+COMMAND_KEY = "org.sophia.grapevine.command"  # the session command an Agent's message answers
 STOP_WORDS = {"stop", "stop.", "stop!"}
 
 
@@ -159,6 +160,8 @@ class Message:
     is_agent: bool  # sent by an Agent's user
     is_notice: bool  # one of Grapevine's own notices (never counts, never triggers)
     mentions: frozenset[str] = frozenset()
+    # The session command an Agent's message answers (session turns); None otherwise.
+    command_id: str | None = None
 
     @property
     def is_person(self) -> bool:
