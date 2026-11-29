@@ -172,11 +172,15 @@ class FakeSessionHost:
             output=f"heard: {c.payload.get('text', '')}"
         )
         self.refuse: tuple[int, str | None] | None = None
+        # When set (and not yet open), a create waits for it before it is taken: a test can stop
+        # the client while its POST is in flight.
+        self.create_gate: asyncio.Event | None = None
         self.sessions: dict[str, Session] = {}
         self.threads: dict[tuple[str, str, str], str] = {}
         self.command_threads: dict[str, str] = {}
         self.requests: list[tuple[str, str, Any]] = []
         self.streams_opened: list[tuple[str, str | None]] = []
+        self.expired: list[tuple[str, int]] = []  # (session, resume point) answered 410
         self._seq = itertools.count(1)
         self._runner: web.AppRunner | None = None
         self.url = ""
@@ -430,6 +434,8 @@ class FakeSessionHost:
         refused = self._gate(request)
         if refused is not None:
             return refused
+        if self.create_gate is not None:
+            await asyncio.shield(self.create_gate.wait())
         try:
             body = await request.json()
         except ValueError:
@@ -636,6 +642,7 @@ class FakeSessionHost:
         since = int(raw) if raw not in (None, "") else -1
         self.streams_opened.append((session.session_id, raw))
         if since >= 0 and since + 1 < session.oldest_kept:
+            self.expired.append((session.session_id, since))
             return _error(
                 410,
                 "resume_point_expired",
