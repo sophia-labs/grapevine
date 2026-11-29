@@ -186,6 +186,15 @@ class EventLedger:
                 ) STRICT
                 """
             )
+            # Whether the command opened its session (its answer is then the session's result).
+            command_columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(session_commands)")
+            }
+            if "opened" not in command_columns:
+                self._connection.execute(
+                    "ALTER TABLE session_commands ADD COLUMN opened INTEGER NOT NULL DEFAULT 0"
+                )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_session_commands_thread "
                 "ON session_commands(thread_key, created_at_ms)"
@@ -584,7 +593,16 @@ class EventLedger:
         return None if row is None else _session_command(row)
 
     def update_session_command(self, command_id: str, **fields: Any) -> None:
-        allowed = {"state", "session_id", "body", "outcome", "output", "tokens", "said_ref"}
+        allowed = {
+            "state",
+            "session_id",
+            "body",
+            "outcome",
+            "output",
+            "tokens",
+            "said_ref",
+            "opened",
+        }
         if set(fields) - allowed:
             raise ValueError(f"unknown session command fields {sorted(set(fields) - allowed)}")
         if "body" in fields:

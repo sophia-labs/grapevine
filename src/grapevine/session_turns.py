@@ -65,6 +65,9 @@ SESSION_CODES = {
     "mode_denied",
     "session_start_failed",
     "owner_proof_required",
+    "owner_proof_unavailable",
+    "door_graph_mismatch",
+    "door_request_invalid",
 }
 
 
@@ -88,18 +91,30 @@ class ResumeExpired(Exception):
         self.head = head
 
 
+# The engine door's own refusals that mean "no sessions here": take the Operation path.
+DOOR_FALLBACKS = {
+    "sessions_grant_required": "Grapevine's grant does not include agent sessions",
+    "service_not_ready": "Sophia Compute is starting",
+    "service_not_installed": "Sophia Compute is not installed",
+    "service_unavailable": "Sophia Compute is not running",
+    "service_transport_failed": "the engine could not reach Sophia Compute",
+}
+
+
 def falls_back(error: SessionHostError) -> str | None:
-    """Why this answer means "take the Operation path", or None when it is the host's own."""
+    """Why this answer means "take the Operation path", or None when it is the host's own (or a
+    refusal of the door's that the room must hear about, such as ``door_request_invalid``)."""
     if error.status == 0:
         return "the engine's session route did not answer"
-    if error.status in {502, 503} and error.code not in SESSION_CODES:
-        return "Sophia Compute is not running"
+    if error.code in DOOR_FALLBACKS:
+        return DOOR_FALLBACKS[error.code]
     if error.status == 404 and error.code not in SESSION_CODES:
-        return "this engine has no session route"
+        # An older engine (an empty 404), or a Sophia Compute without the session routes.
+        return "the engine or Sophia Compute has no session route"
     if error.status == 403 and error.code == "owner_proof_required":
         return "the engine's door did not give the owner's proof to Sophia Compute"
-    if error.status == 403 and error.code not in SESSION_CODES:
-        return "Grapevine's grant does not include agent sessions"
+    if error.status == 503 and error.code == "owner_proof_unavailable":
+        return "Sophia Compute is not set up to receive the owner's proof"
     if error.status == 401:
         return "the engine's door refused Grapevine's token for sessions"
     return None
@@ -156,6 +171,10 @@ class SessionHost:
 
     async def command(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         return await self._call("POST", f"/{quote(session_id, safe='')}/commands", body)
+
+    async def session(self, session_id: str) -> dict[str, Any]:
+        answer = await self._call("GET", f"/{quote(session_id, safe='')}")
+        return answer if isinstance(answer, dict) else {}
 
     async def commands(self, session_id: str) -> list[dict[str, Any]]:
         answer = await self._call("GET", f"/{quote(session_id, safe='')}/commands")
@@ -253,14 +272,34 @@ class SessionTurns:
             and responder not in message.mentions
             and message.text.strip()
         ][-CONTEXT_LIMIT:]
+        sender = str(raw.get("sender", ""))
+        speaking = next((m for m in history if m.event_id == raw["event_id"]), None)
+        builtin = getattr(binding, "builtin", None)
         body: dict[str, Any] = {
-            "agent": {"definitionDocumentId": binding.definition_document_id},
+            "agent": {"builtin": builtin}
+            if builtin
+            else {"definitionDocumentId": binding.definition_document_id},
             "threadKey": thread_key_for(target.channel, target.topic),
-            "clientId": str(raw.get("sender", "")),
+            "clientId": sender,
             "commandId": command_id,
             "text": str(raw.get("content", {}).get("body", "")).strip()[:32000] or "(empty)",
             "eventId": str(raw["event_id"]),
         }
+        if speaking is not None and speaking.is_agent:
+            speaker: dict[str, Any] = {"name": sender[:128], "kind": "agent"}
+            other = next(
+                (b for b in self.bindings.values() if self.backend.agent_user(b) == sender), None
+            )
+            if other is not None:
+                speaker["agentUri"] = other.agent_ref
+            body["speaker"] = speaker
+        else:
+            body["speaker"] = {"name": sender[:128], "kind": "person"}
+        # The thread's driver, on every session of the thread: the person who started it (the
+        # root's sender when a person, else the first person who wrote in it).
+        driver = driver_of(history, target.topic)
+        if driver:
+            body["driver"] = driver
         if context:
             body["context"] = context
         return body
@@ -325,7 +364,11 @@ class SessionTurns:
             driver=answer.get("driver"),
         )
         await asyncio.to_thread(
-            self.ledger.update_session_command, command_id, state="sent", session_id=session_id
+            self.ledger.update_session_command,
+            command_id,
+            state="sent",
+            session_id=session_id,
+            opened=1 if answer.get("created") else 0,
         )
         self.read(session_id)
         return True
@@ -395,12 +438,15 @@ class SessionTurns:
                 delay = min(delay * 2, 10.0)
 
     async def recover(self, session_id: str, head: int) -> None:
-        """The resume point was pruned: settle our open commands from their stored records,
-        then read on from the head."""
+        """The resume point was pruned: settle our open commands from their stored records (the
+        session's opening message is not a command row: its answer is the session's
+        ``result``), then read on from the head."""
         log.warning("the events of %s since the last one read were pruned; rebuilding", session_id)
         records = {c.get("command_id"): c for c in await self.host.commands(session_id)}
         for command in await self._open_commands(session_id):
             record = records.get(command["command_id"])
+            if record is None and command.get("opened"):
+                record = opening_record(await self.host.session(session_id))
             if record is None:
                 continue
             result = record.get("result") if isinstance(record.get("result"), dict) else {}
@@ -557,6 +603,29 @@ class SessionTurns:
             seen["sessions"] += 1
             self.read(session_id)
         return seen
+
+
+def driver_of(history: list[Any], root: str) -> str | None:
+    """Who drives the thread's sessions: the root's sender when a person, else the first person
+    who wrote in the thread (an Agent never drives)."""
+    root_message = next((m for m in history if m.event_id == root), None)
+    if root_message is not None and root_message.is_person:
+        return root_message.sender
+    first = next((m for m in history if m.is_person), None)
+    return first.sender if first is not None else None
+
+
+def opening_record(answer: dict[str, Any]) -> dict[str, Any] | None:
+    """A session's opening message as a command record, from ``GET …/{id}``'s
+    ``session.result`` (``{output, outcome, status}``), once it is answered."""
+    session = answer.get("session") if isinstance(answer.get("session"), dict) else answer
+    result = session.get("result") if isinstance(session, dict) else None
+    if not isinstance(result, dict):
+        return None
+    status = str(result.get("status") or "completed")
+    if status in {"failed", "error"}:
+        return {"state": "failed", "error": result.get("code") or "internal"}
+    return {"state": "completed", "result": result}
 
 
 def refusal_line(error: SessionHostError) -> str:

@@ -7,7 +7,7 @@ import asyncio
 
 import pytest
 from fake_session_host import Answer
-from session_stack import SENDER, VERA, A, B, Stack
+from session_stack import AGENT_A, SENDER, VERA, A, B, Stack
 
 from grapevine.session_turns import thread_key_for
 
@@ -43,8 +43,10 @@ async def test_a_volley_between_two_agents_trips_max_pair_volleys_counted_by_com
     sent = [c for s in stack.host.sessions.values() for c in s.commands.values()]
     assert len(sent) == 3, "the fourth turn was never sent"
     b_session = next(s for s in stack.host.sessions.values() if s.agent_key.endswith("agent-b"))
-    assert b_session.driver == A, "the Agent that addressed B is the speaker of B's first command"
-    assert [c.client_id for c in b_session.commands.values()] == [A]
+    assert b_session.driver == VERA, "the person who started the thread drives every session"
+    [chime] = b_session.commands.values()
+    assert chime.client_id == A and chime.name == "chime", "an Agent's message is a chime"
+    assert chime.request["speaker"] == {"name": A, "kind": "agent", "agentUri": AGENT_A}
     # The commands' state in the ledger: three answered, the fourth refused by conduct.
     states = sorted(
         c["state"]

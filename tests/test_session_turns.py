@@ -8,7 +8,7 @@ import time
 
 import pytest
 from fake_session_host import Answer
-from session_stack import AGENT_A, VERA, A, B, Stack
+from session_stack import AGENT_A, SAM, VERA, A, B, Stack
 
 from grapevine.conduct import COMMAND_KEY
 from grapevine.session_turns import command_id_for, thread_key_for
@@ -106,3 +106,17 @@ async def test_a_redelivered_message_is_one_command_and_one_reply(stack):
     assert len(stack.said_by("general", root, A)) == 1
     assert len(stack.host.commands_named("prompt")) == 1
     assert B not in {e["sender"] for e in stack.thread("general", root)}
+
+
+async def test_someone_else_in_the_thread_chimes_and_the_starter_still_drives(stack):
+    await stack.start_grapevine()
+    root = stack.say("general", "A, my question", mentions=(A,))
+    await stack.until("the reply", lambda: stack.said_by("general", root, A))
+    stack.say("general", "A, mine too", who=SAM, mentions=(A,), thread=root)
+    await stack.until("the second reply", lambda: len(stack.said_by("general", root, A)) == 2)
+    [session] = stack.host.sessions.values()
+    assert session.driver == VERA
+    assert [(c.name, c.client_id) for c in session.commands.values()] == [
+        ("prompt", VERA),
+        ("chime", SAM),
+    ]

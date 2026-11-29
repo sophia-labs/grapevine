@@ -27,6 +27,9 @@ class MatrixAgent:
     definition_document_id: str = "domain-agent-definition"
     operation_id: str = "grapevine.respond"
     label: str = "Agent"
+    # Answered by Sophia Compute's built-in agent (``workspace-chat``) in session turns, instead
+    # of the definition document.
+    builtin: str | None = None
     # Not a Zulip user: Zulip-only code (the projector's bindings) skips it.
     zulip_user_id: None = None
 
@@ -48,7 +51,16 @@ class MatrixAgent:
             str(value.get("definitionDocumentId", "domain-agent-definition")),
             str(value.get("operationId", "grapevine.respond")),
             str(value.get("label", "Agent")).strip() or "Agent",
+            builtin=_builtin(value.get("builtin")),
         )
+
+
+def _builtin(value: Any) -> str | None:
+    if value is None:
+        return None
+    if value != "workspace-chat":
+        raise ValueError('a Matrix agent\'s builtin is "workspace-chat" or absent')
+    return "workspace-chat"
 
 
 @dataclass(frozen=True)

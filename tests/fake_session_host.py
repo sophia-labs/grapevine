@@ -45,16 +45,19 @@ CHOICES = [
     "end (no message.completed follows); the command settles completed.",
     "A 410 resume is rebuilt from GET …/{id}/commands (the contract names a transcript in "
     "`document` without its shape); a command record's `result` is {output, outcome}.",
-    "A creating call from an Agent (A mentions B in a person's thread) makes A the driver of B's "
-    "session; the contract has no field to name the driver at creation, nor a kind for an Agent "
-    "speaking.",
+    "Settled by the amended contract: `driver` is named apart from the speaker, an Agent's "
+    "message (`speaker.kind: agent`) is always a chime, and a create whose speaker is an Agent "
+    "without `driver` is 400.",
     "A create refused with 409 budget_exhausted records no command: a retry is refused again, "
     "never answered as a duplicate.",
     "cancel's commandId and idempotencyKey are the same value; a cancel ends only the running "
     "turn, never a queued one.",
     "Usage against the token budget is inputTokens + outputTokens.",
-    "A door refusal for want of the sessions grant is a 403 whose code is none of the contract's "
-    "(this fake: `grant_required`); an engine without the routes answers 404 with no code.",
+    "Settled by the engine's door: its refusals are {ok:false, error, code} with stable codes "
+    "(403 sessions_grant_required, 503 service_not_ready / service_not_installed / "
+    "service_unavailable, 502 service_transport_failed); an older engine answers 404, empty.",
+    "The opening message is not a command row: GET …/commands omits it, and GET …/{id} carries "
+    "its answer as session.result {output, outcome, status} once answered.",
     "turn.failed with code cancelled is followed by command.failed for that command, and the "
     "cancel command itself by command.completed.",
 ]
@@ -72,6 +75,7 @@ CREATE_FIELDS = {
     "budget",
     "kind",
     "graphId",
+    "driver",
 }
 RETRY_FIELDS = ("text", "kind", "speaker", "context", "eventId")
 
@@ -100,6 +104,7 @@ class Command:
     error: str | None = None
     submitted_at: int = field(default_factory=lambda: int(time.time() * 1000))
     completed_at: int | None = None
+    opening: bool = False  # the session's opening message: not a command row (contract 7.1)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -236,8 +241,8 @@ class FakeSessionHost:
         if self.refuse is not None:
             status, code = self.refuse
             if code is None:
-                return web.Response(status=status, text="Not Found")
-            return _error(status, code)
+                return web.Response(status=status)  # an older engine: an empty 404
+            return web.json_response({"ok": False, "error": code, "code": code}, status=status)
         if self.token and request.headers.get("authorization") != f"Bearer {self.token}":
             return _error(401, "unauthenticated")
         if request.match_info["graph"] != self.graph or request.match_info["owner"] != self.owner:
@@ -285,7 +290,7 @@ class FakeSessionHost:
                 session,
                 "budget.exhausted",
                 command.command_id,
-                {"commandId": command.command_id, "dimension": "turns"},
+                {"commandId": command.command_id, "code": "budget_exhausted", "dimension": "turns"},
             )
             return _error(409, "budget_exhausted", "this thread's turns are spent")
         session.turns_used += 1
@@ -310,7 +315,7 @@ class FakeSessionHost:
             command.state = "delivered"
             self._emit(
                 session,
-                f"input.{command.name}",
+                "input.follow_up" if command.name == "chime" else f"input.{command.name}",
                 command.command_id,
                 {"value": {**command.payload, "commandId": command.command_id}},
             )
@@ -467,6 +472,15 @@ class FakeSessionHost:
                 or not (1 <= len(item["text"]) <= 4000)
             ):
                 return _error(400, "request_invalid", "context item")
+        speaker = body.get("speaker", {"name": body["clientId"], "kind": "person"})
+        if (
+            not isinstance(speaker, dict)
+            or set(speaker) - {"name", "kind", "agentUri"}
+            or speaker.get("kind", "person") not in {"person", "agent"}
+            or ("agentUri" in speaker and speaker.get("kind") != "agent")
+        ):
+            return _error(400, "request_invalid", "speaker")
+        by_agent = speaker.get("kind") == "agent"
         agent = body["agent"]
         if not isinstance(agent, dict) or len(agent) != 1:
             return _error(400, "request_invalid", "agent")
@@ -493,6 +507,8 @@ class FakeSessionHost:
         created = False
         previous = None
         if session is None or session.state == "ended":
+            if by_agent and not body.get("driver"):
+                return _error(400, "request_invalid", "an Agent's create names the driver")
             previous = session.session_id if session is not None else None
             budget = body.get("budget") or {}
             session = Session(
@@ -501,7 +517,7 @@ class FakeSessionHost:
                 agent_key=agent_key,
                 agent_uri=agent_uri,
                 thread_key=thread,
-                driver=body["clientId"],
+                driver=body.get("driver") or body["clientId"],
                 turns_limit=budget.get("turns"),
                 tokens_limit=budget.get("tokens"),
                 previous=previous,
@@ -511,8 +527,11 @@ class FakeSessionHost:
             created = True
         kind = body.get("kind")
         if kind is None:
-            kind = "prompt" if created or body["clientId"] == session.driver else "chime"
-        if kind == "prompt" and body["clientId"] != session.driver:
+            if by_agent:
+                kind = "chime"  # an Agent never drives
+            else:
+                kind = "prompt" if body["clientId"] == session.driver else "chime"
+        if kind == "prompt" and (by_agent or body["clientId"] != session.driver):
             return _error(409, "not_driver", "only the driver prompts")
         payload = {k: body[k] for k in ("text", "speaker", "context", "eventId") if k in body}
         if kind == "chime":
@@ -525,6 +544,7 @@ class FakeSessionHost:
             payload,
             {**{n: body.get(n) for n in RETRY_FIELDS}, "_created": created},
         )
+        command.opening = created
         refused = self._accept(session, command)
         if refused is not None:
             if created:  # nothing was accepted: the session holds no message
@@ -574,8 +594,17 @@ class FakeSessionHost:
         session = self._session_or_404(request)
         if isinstance(session, web.Response):
             return session
+        opening = next((c for c in session.commands.values() if c.opening), None)
+        result = None
+        if opening is not None and opening.state in {"completed", "failed"}:
+            result = {
+                **(opening.result or {}),
+                "status": opening.state,
+                **({"code": opening.error} if opening.error else {}),
+            }
         return web.json_response(
             {
+                "session": {"sessionId": session.session_id, "result": result},
                 "sessionId": session.session_id,
                 "state": session.state,
                 "driver": session.driver,
@@ -588,7 +617,9 @@ class FakeSessionHost:
         session = self._session_or_404(request)
         if isinstance(session, web.Response):
             return session
-        return web.json_response({"commands": [c.record() for c in session.commands.values()]})
+        return web.json_response(
+            {"commands": [c.record() for c in session.commands.values() if not c.opening]}
+        )
 
     async def _command(self, request: web.Request) -> web.Response:
         session = self._session_or_404(request)
@@ -612,10 +643,18 @@ class FakeSessionHost:
             command_id, session.session_id, name, client_id, body.get("payload", {}), body
         )
         if name == "cancel":
-            session.commands[command_id] = command
             running = session.running_task
-            if running is not None and not running.done():
-                running.cancel()
+            if running is None or running.done():
+                return web.json_response(
+                    {
+                        "command": None,
+                        "duplicate": False,
+                        "nothingRunning": True,
+                        "code": "nothing_running",
+                    }
+                )
+            session.commands[command_id] = command
+            running.cancel()
             command.state = "completed"
             self._emit(
                 session,

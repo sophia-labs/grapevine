@@ -166,6 +166,35 @@ async def test_refusals_stand_in_for_the_door(host):
     fake.refuse = (404, None)
     async with http.post(BASE, json=create()) as response:
         assert response.status == 404
-    fake.refuse = (403, "grant_required")
+    fake.refuse = (403, "sessions_grant_required")
     status, body = await post(http, BASE, create())
-    assert status == 403 and body["code"] == "grant_required"
+    assert status == 403 and body["code"] == "sessions_grant_required"
+
+
+async def test_an_agent_never_drives_and_cancel_with_nothing_running(host):
+    fake, http = host
+    agent = {"name": "@_grapevine_a:s", "kind": "agent", "agentUri": "urn:sophia:agent:a"}
+    status, refused = await post(http, BASE, create(client="@_grapevine_a:s", speaker=agent))
+    assert status == 400 and refused["code"] == "request_invalid", (
+        "an Agent's create names a driver"
+    )
+    status, made = await post(
+        http, BASE, create(client="@_grapevine_a:s", speaker=agent, driver="@ana:s")
+    )
+    assert status == 202 and made["driver"] == "@ana:s" and made["command"]["kind"] == "chime"
+    sid = made["sessionId"]
+    await settled(http, sid, "$e1")
+    status, nothing = await post(
+        http, f"{BASE}/{sid}/commands", {"commandId": "x", "name": "cancel", "clientId": "@b:s"}
+    )
+    assert status == 200 and nothing == {
+        "command": None,
+        "duplicate": False,
+        "nothingRunning": True,
+        "code": "nothing_running",
+    }
+    async with http.get(f"{BASE}/{sid}/commands") as response:
+        assert (await response.json())["commands"] == [], "the opening message is not a row"
+    async with http.get(f"{BASE}/{sid}") as response:
+        result = (await response.json())["session"]["result"]
+    assert result["status"] == "completed" and result["output"].startswith("heard:")

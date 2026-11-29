@@ -31,10 +31,12 @@ async def healthz(stack) -> dict:
 
 
 REFUSALS = [
-    ((404, None), "this engine has no session route"),
-    ((403, "grant_required"), "Grapevine's grant does not include agent sessions"),
+    ((404, None), "the engine or Sophia Compute has no session route"),
+    ((403, "sessions_grant_required"), "Grapevine's grant does not include agent sessions"),
+    ((503, "service_not_ready"), "Sophia Compute is starting"),
+    ((503, "service_not_installed"), "Sophia Compute is not installed"),
     ((503, "service_unavailable"), "Sophia Compute is not running"),
-    ((502, None), "Sophia Compute is not running"),
+    ((502, "service_transport_failed"), "the engine could not reach Sophia Compute"),
 ]
 
 
@@ -81,7 +83,7 @@ async def test_sessions_then_the_operation_when_the_door_stops_serving_them(stac
     assert stack.said_by("general", root, A)[1]["content"]["body"] == "the Operation answered"
     health = await healthz(stack)
     assert health["replies"] == "operations"
-    assert health["replies_reason"] == "this engine has no session route"
+    assert health["replies_reason"] == "the engine or Sophia Compute has no session route"
 
 
 async def test_on_the_operation_path_a_slow_room_holds_up_no_other(stack):
