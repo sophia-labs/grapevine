@@ -5,6 +5,50 @@ message is a command on that session, and Grapevine reads the session's event st
 the Agent answers. Grapevine is the session's client, never its driver. The wire contract is
 Choreograph's `docs/agent-session-contract.md`; this page says what Grapevine does with it.
 
+## Turning it on
+
+The engine's door serves sessions only to a token that holds `sessions.drive` for the graph.
+That scope comes with the `grapevine-sessions` grant, which the owner gives by name:
+
+    gardend service enable grapevine --grant grapevine-sessions --graph grapevine
+
+Sophia Compute needs its own consent to file its records:
+`gardend service enable choreograph --grant compute --graph grapevine`. On the plain `grapevine`
+grant the door refuses, and replies go by the Operation path, as before.
+
+An Agent is answered by Compute's built-in chat agent when its settings say
+`"builtin": "workspace-chat"`. Otherwise it is answered by its `definitionDocumentId`. For
+example, in the matrix service's `GRAPEVINE_MATRIX_AGENTS_JSON`:
+
+    [{"localpart": "_grapevine_sophia", "agentRef": "urn:sophia:agent:sophia",
+      "label": "Sophia", "builtin": "workspace-chat"}]
+
+## What is proven, and against what
+
+Against the real engine, the real homeserver and a Sophia Compute with the session routes
+(`tests/test_sessions_real.py`, the built-in chat agent on Compute's mock model):
+- a person's mention is answered in the thread, from the Agent's own user, by a session turn,
+  and `/healthz` says `"replies": "sessions"`;
+- a second message in the thread continues the same session. The door's lookup for the thread
+  key gives one session, driven by the person. Its commands list holds the second message: the
+  opening message is not a command row, and its answer is the session's `result`;
+- a message in another thread gets another session;
+- after Grapevine is stopped and started, a third message in the first thread reaches the same
+  session;
+- on the plain `grapevine` grant the Operation path answers, and `/healthz` says
+  `"replies": "operations"`, "Grapevine's grant does not include agent sessions";
+- Compute's records are in the graph's `:projection:session`: `agt:Session`, `agt:Run`,
+  `agt:Turn` and their anchors.
+
+Only against the fake session host (`tests/fake_session_host.py`), not yet for real:
+- the outcomes `no_reply` and `needs_person`, and every `turn.failed` line;
+- "stop" cancelling a running turn: Compute's own cancel of a running turn is not proven on its
+  side either;
+- the token budget, and the host refusing a message for the thread's turns;
+- Agents addressing Agents through sessions (an Agent's message as a chime);
+- a restart in the middle of a turn, a create in flight, and a 410 rebuild;
+- the door's other refusals (`service_not_ready`, `service_not_installed`, an empty 404).
+
 ## How a thread becomes a session
 
 When a message in a room mentions an Agent (see `docs/conduct.md` for who may answer), Grapevine:
@@ -15,10 +59,16 @@ When a message in a room mentions an Agent (see `docs/conduct.md` for who may an
    and conduct says why if a breaker tripped.
 3. Records the request it is about to send (`unsent`), then sends it through the engine's door:
    `POST /o/<owner>/g/<graph>/agent-sessions` with:
-   - `agent`: `{"definitionDocumentId": <the Agent's definitionDocumentId>}`;
+   - `agent`: `{"builtin": "workspace-chat"}` when the Agent's settings say so, else
+     `{"definitionDocumentId": <the Agent's definitionDocumentId>}`;
    - `threadKey`: `<room id>/<thread root event id>`;
-   - `clientId`: the sender's Matrix user id. A person who starts a thread drives its session.
-     When an Agent addresses another Agent, the speaker is the first Agent's user;
+   - `clientId`: the sender's Matrix user id;
+   - `driver`: the person who started the thread (the root's sender, or else the first person in
+     the thread). The same driver goes on every session of the thread, and an Agent never
+     drives;
+   - `speaker`: `{"name": <user id>, "kind": "person"}`, or for an Agent
+     `{"name", "kind": "agent", "agentUri": <its agentRef>}`. An Agent's message is always a
+     chime;
    - `commandId`: as above;
    - `text`: what was said, and `eventId`: its Matrix event id;
    - `context`: the thread's messages since the Agent last spoke that did not mention it,
@@ -102,7 +152,9 @@ At start, before Grapevine takes new messages:
    completed while Grapevine was down is said then, once.
 4. If the host has pruned events after that point (410 `resume_point_expired`), Grapevine reads
    the session's command records (`GET …/agent-sessions/<id>/commands`) and settles its open
-   commands from them. Then it reads on from the head the host named.
+   commands from them. The session's opening message is not a command row, so its answer comes
+   from `GET …/agent-sessions/<id>` (`session.result`). Then Grapevine reads on from the head
+   the host named.
 
 The one gap: a message is recorded and the homeserver is told so a moment before its turn is
 recorded as `pending`. A crash in that moment loses the turn, as it did before sessions.
@@ -114,11 +166,14 @@ Operation that Sophia Compute runs) answers instead when the door:
 
 | Answers | Reason shown |
 |---|---|
-| 404 without a session code (an engine without the routes) | "this engine has no session route" |
-| 403 with a code that is not one of the session contract's (no sessions grant; under the plain `grapevine` grant the door refuses) | "Grapevine's grant does not include agent sessions" |
-| 403 `owner_proof_required` | "the engine's door did not give the owner's proof to Sophia Compute" |
+| 403 `sessions_grant_required` (the plain `grapevine` grant) | "Grapevine's grant does not include agent sessions" |
+| 503 `service_not_ready` | "Sophia Compute is starting" |
+| 503 `service_not_installed` | "Sophia Compute is not installed" |
+| 503 `service_unavailable` | "Sophia Compute is not running" |
+| 502 `service_transport_failed` | "the engine could not reach Sophia Compute" |
+| 404 without a session code (an older engine answers an empty 404; a Compute without the routes, such as the released 0.1.4, also answers 404) | "the engine or Sophia Compute has no session route" |
+| 403 `owner_proof_required`, 503 `owner_proof_unavailable` | the owner's proof did not reach Compute |
 | 401 | "the engine's door refused Grapevine's token for sessions" |
-| 502 or 503 without a session code | "Sophia Compute is not running" |
 | nothing (no connection) | "the engine's session route did not answer" |
 
 The choice is made per turn. It is logged once each time it changes
