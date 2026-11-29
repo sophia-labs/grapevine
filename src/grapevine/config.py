@@ -245,6 +245,9 @@ class Config:
 
 
 GRANT = "grapevine"
+# The grants a local Grapevine runs on: the plain one (replies by Operation), and the one that
+# also lets it drive agent sessions through the engine's door (``sessions.drive``).
+GRANTS = {GRANT, "grapevine-sessions"}
 
 
 class ConsentMissing(ValueError):
@@ -268,7 +271,7 @@ def local_engine_credentials(values: Mapping[str, str]) -> tuple[str, str]:
     graphs = [g for g in values.get("SOPHIA_SERVICE_GRAPHS", "").split(",") if g.strip()]
     token = values.get("MNEMOSYNE_MCP_ACCESS_TOKEN", "")
     run = f"gardend service enable grapevine --grant {GRANT} --graph {wanted or 'grapevine'}"
-    if grant != GRANT or not graphs or not token:
+    if grant not in GRANTS or not graphs or not token:
         raise ConsentMissing(
             "Grapevine has not been given its grant, so it does not start. To let it write "
             f"the conversation into one graph and ask its Agents, run: {run}"
