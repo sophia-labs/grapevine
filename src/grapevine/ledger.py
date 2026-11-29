@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .canonical import canonical_json, sha256_bytes
 from .events import SourceEvent
@@ -48,7 +49,7 @@ class AgentTurnReceipt:
     request_sha256: str
     state: str
     plan_sha256: str | None
-    zulip_message_id: int | None
+    zulip_message_id: int | str | None  # a Zulip message id, or another backend's message id
 
 
 class EventLedger:
@@ -135,9 +136,68 @@ class EventLedger:
                 ) STRICT
                 """
             )
+            # A reply's message id in a backend whose ids are not integers (a Matrix event id).
+            columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(agent_turns)")
+            }
+            if "delivered_message_ref" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE agent_turns ADD COLUMN delivered_message_ref TEXT"
+                )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_source_order "
                 "ON source_events(witness, seq, event_id)"
+            )
+            # Session turns: a chat thread is one agent session in Sophia Compute per Agent.
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_threads (
+                    thread_key TEXT NOT NULL,
+                    agent_ref TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    agent_uri TEXT,
+                    driver TEXT,
+                    last_seq INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL CHECK(state IN ('open', 'ended')),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (thread_key, agent_ref)
+                ) STRICT
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_commands (
+                    command_id TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL,
+                    agent_ref TEXT NOT NULL,
+                    agent_user TEXT NOT NULL,
+                    thread_key TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('pending', 'refused', 'operation',
+                        'unsent', 'sent', 'completed', 'failed', 'rejected')),
+                    session_id TEXT,
+                    body_json TEXT,
+                    outcome TEXT,
+                    output TEXT,
+                    tokens INTEGER NOT NULL DEFAULT 0,
+                    said_ref TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                ) STRICT
+                """
+            )
+            # Whether the command opened its session (its answer is then the session's result).
+            command_columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(session_commands)")
+            }
+            if "opened" not in command_columns:
+                self._connection.execute(
+                    "ALTER TABLE session_commands ADD COLUMN opened INTEGER NOT NULL DEFAULT 0"
+                )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_commands_thread "
+                "ON session_commands(thread_key, created_at_ms)"
             )
 
     def close(self) -> None:
@@ -274,6 +334,13 @@ class EventLedger:
             },
             now_ms=now_ms,
         )
+
+    def state(self, key: str) -> object | None:
+        """A backend's own durable state (for example an application-service transaction id)."""
+        return self._get_state(key)
+
+    def set_state(self, key: str, value: object, *, now_ms: int | None = None) -> None:
+        self._put_state(key, value, now_ms=now_ms)
 
     def clear_queue_cursor(self, *, now_ms: int | None = None) -> None:
         with self._lock, self._connection:
@@ -466,18 +533,22 @@ class EventLedger:
         *,
         event_id: str,
         agent_ref: str,
-        zulip_message_id: int,
+        zulip_message_id: int | str,
         now_ms: int | None = None,
     ) -> AgentTurnReceipt:
         timestamp = now_ms or int(time.time() * 1000)
+        # A Zulip message id is an integer; another backend's (a Matrix event id) is text.
+        number = zulip_message_id if isinstance(zulip_message_id, int) else None
+        reference = None if isinstance(zulip_message_id, int) else str(zulip_message_id)
         with self._lock, self._connection:
             changed = self._connection.execute(
                 """
                 UPDATE agent_turns
-                SET state = 'sent', zulip_message_id = ?, updated_at_ms = ?
+                SET state = 'sent', zulip_message_id = ?, delivered_message_ref = ?,
+                    updated_at_ms = ?
                 WHERE event_id = ? AND agent_ref = ? AND state = 'planned'
                 """,
-                (zulip_message_id, timestamp, event_id, agent_ref),
+                (number, reference, timestamp, event_id, agent_ref),
             ).rowcount
             if changed != 1:
                 existing = self.get_agent_turn(event_id, agent_ref)
@@ -494,6 +565,137 @@ class EventLedger:
                 (event_id, agent_ref),
             ).fetchone()
         return None if row is None else _agent_turn_receipt(row)
+
+    # ---- session turns
+    def add_session_command(
+        self, *, command_id: str, event_id: str, agent_ref: str, agent_user: str, thread_key: str
+    ) -> tuple[dict[str, Any], bool]:
+        """The command for this (event, Agent): recorded once as ``pending``; True when new."""
+        timestamp = int(time.time() * 1000)
+        with self._lock, self._connection:
+            created = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO session_commands(command_id, event_id, agent_ref,
+                    agent_user, thread_key, state, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (command_id, event_id, agent_ref, agent_user, thread_key, timestamp, timestamp),
+            ).rowcount
+        command = self.session_command(command_id)
+        assert command is not None
+        return command, created == 1
+
+    def session_command(self, command_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM session_commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+        return None if row is None else _session_command(row)
+
+    def update_session_command(self, command_id: str, **fields: Any) -> None:
+        allowed = {
+            "state",
+            "session_id",
+            "body",
+            "outcome",
+            "output",
+            "tokens",
+            "said_ref",
+            "opened",
+        }
+        if set(fields) - allowed:
+            raise ValueError(f"unknown session command fields {sorted(set(fields) - allowed)}")
+        if "body" in fields:
+            fields["body_json"] = canonical_json(fields.pop("body")).decode("utf-8")
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE session_commands SET {assignments}, updated_at_ms = ? "
+                "WHERE command_id = ?",
+                (*fields.values(), int(time.time() * 1000), command_id),
+            )
+
+    def session_commands(
+        self,
+        *,
+        states: Iterable[str] = (),
+        thread_key: str | None = None,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses, values = [], []
+        states = list(states)
+        if states:
+            clauses.append(f"state IN ({', '.join('?' for _ in states)})")
+            values.extend(states)
+        if thread_key is not None:
+            clauses.append("thread_key = ?")
+            values.append(thread_key)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            values.append(session_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT * FROM session_commands {where} ORDER BY created_at_ms, command_id",
+                values,
+            ).fetchall()
+        return [_session_command(row) for row in rows]
+
+    def thread_tokens(self, thread_key: str) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COALESCE(SUM(tokens), 0) AS spent FROM session_commands "
+                "WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+        return int(row["spent"])
+
+    def save_session_thread(
+        self,
+        *,
+        thread_key: str,
+        agent_ref: str,
+        session_id: str,
+        agent_uri: str | None,
+        driver: str | None,
+    ) -> None:
+        """The thread's session for this Agent (a new session, after an ended one, replaces it
+        and starts its stream from the beginning)."""
+        timestamp = int(time.time() * 1000)
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO session_threads(thread_key, agent_ref, session_id, agent_uri, driver,
+                    last_seq, state, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, 0, 'open', ?, ?)
+                ON CONFLICT(thread_key, agent_ref) DO UPDATE SET
+                    last_seq = CASE WHEN session_threads.session_id = excluded.session_id
+                        THEN session_threads.last_seq ELSE 0 END,
+                    state = CASE WHEN session_threads.session_id = excluded.session_id
+                        THEN session_threads.state ELSE 'open' END,
+                    session_id = excluded.session_id,
+                    agent_uri = excluded.agent_uri,
+                    driver = excluded.driver,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (thread_key, agent_ref, session_id, agent_uri, driver, timestamp, timestamp),
+            )
+
+    def session_thread(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM session_threads WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def set_session_seq(self, session_id: str, seq: int, *, ended: bool = False) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE session_threads SET last_seq = MAX(last_seq, ?), "
+                "state = CASE WHEN ? THEN 'ended' ELSE state END, updated_at_ms = ? "
+                "WHERE session_id = ?",
+                (seq, 1 if ended else 0, int(time.time() * 1000), session_id),
+            )
 
     def _get_state(self, key: str) -> object | None:
         with self._lock:
@@ -535,5 +737,14 @@ def _agent_turn_receipt(row: sqlite3.Row) -> AgentTurnReceipt:
         row["request_sha256"],
         row["state"],
         row["plan_sha256"],
-        row["zulip_message_id"],
+        row["zulip_message_id"]
+        if row["zulip_message_id"] is not None
+        else row["delivered_message_ref"],
     )
+
+
+def _session_command(row: sqlite3.Row) -> dict[str, Any]:
+    command = dict(row)
+    body = command.pop("body_json")
+    command["body"] = json.loads(body) if body else None
+    return command

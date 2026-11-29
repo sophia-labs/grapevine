@@ -19,7 +19,7 @@ class AgentReplyPlan:
     agent_ref: str
     disposition: Literal["responded", "no_action", "needs_human"]
     target_id: str
-    reply_to_message_id: int
+    reply_to_message_id: int | str
     text: str | None
     note: str | None
 
@@ -31,6 +31,7 @@ class AgentReplyPlan:
         event: SourceEvent,
         binding: AgentBinding,
         target: MessageTarget,
+        reply_to: int | str | None = None,
     ) -> AgentReplyPlan:
         result = _mapping(value, "operation result")
         candidate = result.get("response", result)
@@ -40,7 +41,8 @@ class AgentReplyPlan:
         disposition = body.get("disposition")
         if disposition not in {"responded", "no_action", "needs_human"}:
             raise AgentReplyError("reply-disposition-invalid")
-        message_id = _source_message_id(event)
+        # The backend names the message a reply answers (a Zulip message id, a Matrix event id).
+        message_id = _source_message_id(event) if reply_to is None else reply_to
         if body.get("eventId") != event.event_id:
             raise AgentReplyError("reply-event-mismatch")
         if body.get("agentRef") != binding.agent_ref:

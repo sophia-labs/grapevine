@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Mapping
@@ -21,7 +22,16 @@ ROLE_RANK = {"viewer": 0, "editor": 1, "owner": 2}
 
 
 class GardenError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+# The engine's answer while Sophia Compute is not up: 503 (not running) or 502 (running, not yet
+# answering). Grapevine waits for it, within a bound, instead of failing the turn.
+COMPUTE_NOT_READY = {502, 503}
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -40,10 +50,11 @@ class GardenClient:
         base_url: str,
         *,
         service_token: str,
-        on_behalf_of: str,
+        on_behalf_of: str | None,
         owner_principal: str,
         graph_id: str,
         activation_timeout_seconds: float = 300,
+        compute_wait_seconds: float = 120,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
         if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
@@ -52,22 +63,53 @@ class GardenClient:
             raise ValueError("Garden service token is required")
         if not OWNER_RE.fullmatch(owner_principal):
             raise ValueError("graph owner principal is invalid")
-        if not ON_BEHALF_RE.fullmatch(on_behalf_of):
+        # None: a local engine. The bearer is the identity; no on-behalf-of header is sent.
+        if on_behalf_of is not None and not ON_BEHALF_RE.fullmatch(on_behalf_of):
             raise ValueError("on-behalf-of identity is invalid")
         self.base_url = base_url.rstrip("/")
         self.owner_principal = owner_principal
         self.graph_id = graph_id
         self.route_prefix = f"/o/{quote(owner_principal, safe=':')}/g/{quote(graph_id, safe='')}"
         self.activation_timeout_seconds = activation_timeout_seconds
+        self.compute_wait_seconds = compute_wait_seconds
         self._headers = {
             "authorization": f"Bearer {service_token}",
-            "x-pn-on-behalf-of": on_behalf_of,
             "accept": "application/json",
             "content-type": "application/json",
             "user-agent": "Sophia-Grapevine/0.1",
         }
+        if on_behalf_of is not None:
+            self._headers["x-pn-on-behalf-of"] = on_behalf_of
         self._session = session
         self._owns_session = session is None
+
+    @staticmethod
+    async def local_owner(
+        base_url: str, *, token: str, session: aiohttp.ClientSession | None = None
+    ) -> str:
+        """The owner of every graph on a local engine: ``subject`` of ``/me/capabilities``."""
+        if not base_url.startswith("http://127.0.0.1"):
+            raise ValueError("a local engine is reached on loopback")
+        own = session is None
+        client = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        try:
+            async with client.get(
+                f"{base_url.rstrip('/')}/me/capabilities",
+                headers={"authorization": f"Bearer {token}", "accept": "application/json"},
+            ) as response:
+                payload = await _json_response(response)
+                if response.status >= 400:
+                    raise GardenError(f"GET /me/capabilities returned HTTP {response.status}")
+        finally:
+            if own:
+                await client.close()
+        subject = payload.get("subject") if isinstance(payload, Mapping) else None
+        engine = payload.get("engine") if isinstance(payload, Mapping) else None
+        if not isinstance(engine, Mapping) or engine.get("kind") != "local":
+            raise GardenError("the engine at GARDEN_LOOPBACK_API_URL is not a local engine")
+        if not isinstance(subject, str) or not OWNER_RE.fullmatch(subject):
+            raise GardenError("the local engine named no owner principal")
+        return subject
 
     async def __aenter__(self) -> GardenClient:
         await self.start()
@@ -123,8 +165,9 @@ class GardenClient:
         packet: ProjectionPacket,
         *,
         dry_run: bool = False,
+        source: str = "zulip",
     ) -> PublishReceipt:
-        bundle = materialize(events, packet)
+        bundle = materialize(events, packet, lane=source)
         current_source = await self._survey(bundle.source_graph_iri)
         current_derived = await self._survey(bundle.derived_graph_iri)
         _assert_source_subjects_compatible(bundle, current_source)
@@ -150,11 +193,41 @@ class GardenClient:
             projection_subject=packet.subject,
         )
 
+    async def select(self, query: str) -> list[dict[str, str]]:
+        """A SPARQL SELECT through the door; each row's terms as plain text (IRIs without their
+        brackets, literals without quotes or datatype)."""
+        response = await self._post(f"{self.route_prefix}/api/sparql/query", {"query": query})
+        rows = response.get("rows", []) if isinstance(response, Mapping) else []
+        return [
+            {name: term_text(value) for name, value in row.items()}
+            for row in rows
+            if isinstance(row, Mapping)
+        ]
+
+    async def update(self, update: str) -> None:
+        await self._post(f"{self.route_prefix}/api/sparql/update", {"update": update})
+
     async def invoke_operation(self, operation_id: str, body: Mapping[str, Any]) -> Any:
-        return await self._post(
-            f"{self.route_prefix}/operations/{quote(operation_id, safe='.')}/invoke",
-            body,
-        )
+        """Run a graph Operation through the engine's door. While Sophia Compute is not ready
+        (502 or 503) wait and try again, up to ``compute_wait_seconds``, saying so."""
+        path = f"{self.route_prefix}/operations/{quote(operation_id, safe='.')}/invoke"
+        deadline = time.monotonic() + self.compute_wait_seconds
+        delay = 1.0
+        while True:
+            try:
+                return await self._post(path, body)
+            except GardenError as error:
+                if error.status not in COMPUTE_NOT_READY or time.monotonic() + delay > deadline:
+                    raise
+                log.warning(
+                    "operation %s: Sophia Compute is not ready (HTTP %s %s); trying again in %.0fs",
+                    operation_id,
+                    error.status,
+                    error.code or "",
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 10.0)
 
     async def _survey(self, graph_iri: str) -> frozenset[str]:
         response = await self._post(
@@ -215,7 +288,11 @@ class GardenClient:
                 if response.status == 202 and allow_202:
                     return payload
                 if response.status >= 400:
-                    raise GardenError(f"POST {path} returned HTTP {response.status}")
+                    raise GardenError(
+                        f"POST {path} returned HTTP {response.status}",
+                        status=response.status,
+                        code=_error_code(payload),
+                    )
                 return payload
 
     async def _get(self, path: str) -> Any:
@@ -236,6 +313,26 @@ class GardenClient:
                 raise GardenError("Garden graph activation failed")
             await asyncio.sleep(0.25)
         raise GardenError("Garden graph activation timed out")
+
+
+def term_text(value: Any) -> str:
+    """An RDF term from a SELECT row as plain text."""
+    if isinstance(value, Mapping):
+        value = value.get("value", "")
+    text = str(value)
+    if text.startswith("<") and text.endswith(">"):
+        return text[1:-1]
+    if text.startswith('"'):
+        end = text.rfind('"')
+        if end > 0:
+            return json.loads(text[: end + 1]) if "\\" in text[: end + 1] else text[1:end]
+    return text
+
+
+def _error_code(payload: Any) -> str | None:
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else None
 
 
 async def _json_response(response: aiohttp.ClientResponse) -> Any:

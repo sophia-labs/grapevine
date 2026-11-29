@@ -1,0 +1,28 @@
+{
+  "serviceId": "matrix",
+  "displayName": "Chat server",
+  "command": "bin/grapevine",
+  "requires": {
+    "commands": [
+      "python3"
+    ]
+  },
+  "args": [
+    "matrix-serve"
+  ],
+  "workingDir": ".",
+  "autostart": false,
+  "healthPath": "/_matrix/client/versions",
+  "proxyMount": "/services/matrix",
+  "memberAccess": "none",
+  "env": [
+    {
+      "name": "TUWUNEL_BIN",
+      "value": "bin/tuwunel"
+    },
+    {
+      "name": "MATRIX_CLIENT_PORT",
+      "value": "8008"
+    }
+  ]
+}

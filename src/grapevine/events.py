@@ -21,6 +21,10 @@ SUPPORTED_KINDS = frozenset(
         "zulip.participant.upsert",
         "zulip.subscription.upsert",
         "zulip.queue.reset",
+        "matrix.message.upsert",
+        "matrix.message.edit",
+        "matrix.message.redact",
+        "matrix.member.upsert",
         "grapevine.identity.linked",
     }
 )

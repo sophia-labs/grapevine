@@ -1,0 +1,32 @@
+{
+  "serviceId": "grapevine",
+  "displayName": "Grapevine",
+  "command": "bin/grapevine",
+  "after": [
+    "matrix"
+  ],
+  "requires": {
+    "commands": [
+      "python3"
+    ]
+  },
+  "args": [
+    "serve"
+  ],
+  "workingDir": ".",
+  "autostart": false,
+  "healthPath": "/healthz",
+  "proxyMount": "/services/grapevine",
+  "memberAccess": "none",
+  "requestsGrant": "grapevine",
+  "env": [
+    {
+      "name": "GRAPEVINE_MODE",
+      "value": "local"
+    },
+    {
+      "name": "GRAPEVINE_BACKEND",
+      "value": "matrix"
+    }
+  ]
+}
