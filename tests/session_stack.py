@@ -45,6 +45,7 @@ class Garden(FakeGarden):
         super().__init__()
         self.invocations: list[dict[str, Any]] = []
         self.operation_text = "the Operation answered"
+        self.slow_rooms: set[str] = set()
 
     async def start(self) -> None: ...
     async def close(self) -> None: ...
@@ -57,6 +58,8 @@ class Garden(FakeGarden):
 
     async def invoke_operation(self, operation_id: str, body: dict[str, Any]) -> Any:
         self.invocations.append(body)
+        if body["replyPolicy"]["targetId"] in self.slow_rooms:
+            await asyncio.sleep(3.0)
         return {
             "response": {
                 "schema": "sophia.grapevine.agent-reply.v1",
